@@ -1,0 +1,124 @@
+"""Tests for ScheduleStore (once/recurring, pause/resume, claim_due) and two-tier recent activity."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import shutil
+import unittest
+import uuid
+
+from pa.context import handoff, situation
+from pa.context.activity import ActivityStore
+from pa.context.schedule import ScheduleStore, next_cron_time
+from pa.core.paths import WorkspaceLayout
+from pa.core.profile import load_profile
+from tests.workspace import make_workspace
+
+
+class ScheduleAndRecentActivityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = make_workspace(prefix="schedule-")
+        self.addCleanup(folder.cleanup)
+        self.ws = Path(folder.name).resolve()
+        self.layout = WorkspaceLayout(self.ws)
+        self.schedules = ScheduleStore(self.layout)
+        self.activities = ActivityStore(self.layout)
+
+    def tearDown(self) -> None:
+        pass
+
+    def test_once_relative_and_claim(self) -> None:
+        t0 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+        entry = self.schedules.create("once", when="+30m", target_activity_id="chat-default", note="check in", now=t0)
+        self.assertEqual(entry.status, "active")
+        self.assertEqual(self.schedules.claim_due(now=t0 + timedelta(minutes=29)), [])
+        due = self.schedules.claim_due(now=t0 + timedelta(minutes=30))
+        self.assertEqual(len(due), 1)
+        self.assertEqual(due[0].id, entry.id)
+        updated = self.schedules.get(entry.id)
+        assert updated is not None
+        self.assertEqual(updated.status, "completed")
+        self.assertIsNone(updated.next_run_at)
+
+    def test_recurring_interval_pause_resume_no_storm(self) -> None:
+        t0 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+        entry = self.schedules.create("recurring", interval_minutes=60, note="roam", now=t0)
+        self.assertEqual(entry.next_run_at, (t0 + timedelta(minutes=60)).isoformat())
+
+        # Pause stops claiming.
+        paused = self.schedules.pause(entry.id, now=t0 + timedelta(minutes=10))
+        self.assertEqual(paused.status, "paused")
+        self.assertEqual(self.schedules.claim_due(now=t0 + timedelta(hours=5)), [])
+
+        # Resume recomputes from now (no storm of missed ticks).
+        t_resume = t0 + timedelta(hours=5)
+        resumed = self.schedules.resume(entry.id, now=t_resume)
+        self.assertEqual(resumed.status, "active")
+        self.assertEqual(resumed.next_run_at, (t_resume + timedelta(minutes=60)).isoformat())
+
+        # Claiming much later yields exactly one catch-up tick and jumps past now.
+        t_late = t_resume + timedelta(hours=10)
+        due = self.schedules.claim_due(now=t_late)
+        self.assertEqual(len(due), 1)
+        after = self.schedules.get(entry.id)
+        assert after is not None and after.next_run_at is not None
+        self.assertGreater(datetime.fromisoformat(after.next_run_at), t_late)
+
+    def test_conflicting_schedule_fields_never_create_an_interval(self) -> None:
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            self.schedules.create("recurring", when="0 9 * * *", interval_minutes=1)
+        with self.assertRaisesRegex(ValueError, "only valid for recurring"):
+            self.schedules.create("once", when="+30m", interval_minutes=1)
+        self.assertEqual(self.schedules.list(), [])
+
+    def test_recurring_cron_next_time(self) -> None:
+        t0 = datetime(2026, 12, 19, 8, 15, tzinfo=timezone.utc)
+        nxt = next_cron_time("0 9 * * *", t0, tz=timezone.utc)
+        self.assertEqual(nxt, datetime(2026, 12, 19, 9, 0, tzinfo=timezone.utc))
+        nxt_next_day = next_cron_time("0 8 * * *", t0, tz=timezone.utc)
+        self.assertEqual(nxt_next_day, datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc))
+
+    def test_once_resume_after_past_marks_expired(self) -> None:
+        t0 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+        entry = self.schedules.create("once", when="+10m", now=t0)
+        self.schedules.pause(entry.id, now=t0 + timedelta(minutes=1))
+        resumed = self.schedules.resume(entry.id, now=t0 + timedelta(minutes=20))
+        self.assertEqual(resumed.status, "expired")
+        self.assertIsNone(resumed.next_run_at)
+
+    def test_cancel_removes_schedule(self) -> None:
+        entry = self.schedules.create("once", when="+5m")
+        self.assertTrue(self.schedules.cancel(entry.id))
+        self.assertFalse(self.schedules.cancel(entry.id))
+        self.assertIsNone(self.schedules.get(entry.id))
+
+    def test_handoff_brief_and_recent_activity_per_id_budget(self) -> None:
+        body, title, brief = handoff.parse_handoff_json(
+            '{"title":"聊调度","brief":"刚定完自主唤醒方案","summary":"详细交接内容"}'
+        )
+        self.assertEqual(body, "详细交接内容")
+        self.assertEqual(title, "聊调度")
+        self.assertEqual(brief, "刚定完自主唤醒方案")
+
+        # Same activity_id overwrites its single slot (never crowds out other activities).
+        self.activities.record_recent("chat-default", "chat", "第一轮聊天", title="默认对话")
+        self.activities.record_recent("auto-read", "autonomous", "在看图鉴笔记", title="读图鉴")
+        self.activities.record_recent("chat-default", "chat", "第二轮聊天", title="默认对话")
+
+        items = self.activities.list_recent()
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["activity_id"], "chat-default")
+        self.assertEqual(items[0]["brief"], "第二轮聊天")
+        self.assertEqual(items[1]["activity_id"], "auto-read")
+
+        # Both chat and autonomous see cross-Activity recent briefs in the life layer.
+        profile = load_profile(self.ws)
+        auto_layers = "\n".join(situation.assemble_layers(profile, "autonomous"))
+        self.assertIn('<pa_life kind="recent">', auto_layers)
+        self.assertIn("chat-default [chat] 默认对话: 第二轮聊天", auto_layers)
+        self.assertIn("auto-read [autonomous] 读图鉴: 在看图鉴笔记", auto_layers)
+
+
+if __name__ == "__main__":
+    unittest.main()

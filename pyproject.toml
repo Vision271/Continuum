@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "continuum"
+version = "0.1.0"
+description = "Host-agnostic persona, Markdown long-term memory, and cross-session handoff layer for AI agents"
+requires-python = ">=3.10"
+dependencies = ["mcp>=1.30,<2"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"pa.core" = ["schemas/profile.schema.json"]
+"pa.memory" = ["prompts/*.md"]
+"pa.context" = ["prompts/*.md"]
+"pa.persona" = ["prompts/*.md"]
+"pa.harnesses" = ["templates/rules/*.md"]

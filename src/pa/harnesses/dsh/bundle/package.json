@@ -1,0 +1,19 @@
+{
+  "name": "@local/pa-dsh-bundle",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Continuum (PA) preset and bridge plugin for DeepSeek Harness.",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

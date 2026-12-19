@@ -1,0 +1,10 @@
+{
+  "memory_enabled": true,
+  "memory_namespace": "main",
+  "recall_enabled": true,
+  "handoff": {
+    "auto": true,
+    "rename": true
+  },
+  "timezone": "UTC"
+}

@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PA workspace profile",
+  "description": "UTF-8 JSON, at most 16384 bytes, with unique keys. The workspace loader also checks filesystem containment.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["memory_enabled"],
+  "properties": {
+    "memory_enabled": {"type": "boolean", "default": false},
+    "memory_namespace": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])",
+      "not": {"pattern": "^(con|prn|aux|nul|com[0-9]|lpt[0-9])$"}
+    },
+    "timezone": {"type": ["string", "null"], "minLength": 1, "maxLength": 64, "default": null},
+    "user_call": {"type": ["string", "null"], "minLength": 1, "maxLength": 64, "default": null},
+    "recall_enabled": {"type": "boolean", "default": false},
+    "extract": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean", "default": false},
+        "provider": {"enum": ["harness", "openai"], "default": "harness"},
+        "model": {"$ref": "#/$defs/model", "default": "default"},
+        "effort": {"$ref": "#/$defs/effort", "default": null},
+        "min_turns": {"type": "integer", "minimum": 1, "default": 4},
+        "base_url": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/endpoint"}], "default": null},
+        "api_key_env": {"$ref": "#/$defs/env", "default": null}
+      },
+      "if": {"required": ["provider"], "properties": {"provider": {"const": "openai"}}},
+      "then": {"required": ["base_url"], "properties": {"base_url": {"$ref": "#/$defs/endpoint"}}}
+    },
+    "embedding": {"$ref": "#/$defs/retrieval"},
+    "rerank": {"$ref": "#/$defs/retrieval"},
+    "recall": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min_score": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.65},
+        "min_cosine": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.62},
+        "rerank_top_n": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8}
+      }
+    },
+    "handoff": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {"$ref": "#/$defs/model", "default": "default"},
+        "effort": {"$ref": "#/$defs/effort", "default": null},
+        "auto": {"type": "boolean", "default": true},
+        "rename": {"type": "boolean", "default": true}
+      }
+    },
+    "daily": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keep_days": {"type": "integer", "minimum": 1, "maximum": 30, "default": 7}
+      }
+    }
+  },
+  "if": {"properties": {"memory_enabled": {"const": true}}},
+  "then": {"required": ["memory_namespace"]},
+  "$defs": {
+    "endpoint": {
+      "type": "string",
+      "format": "uri",
+      "description": "HTTPS or loopback HTTP. No userinfo, query, or fragment. The loader checks the host and port with the URL parser.",
+      "pattern": "^(?:[hH][tT][tT][pP][sS]://(?:[A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\])|[hH][tT][tT][pP]://(?:127\\.0\\.0\\.1|\\[::1\\]|[lL][oO][cC][aA][lL][hH][oO][sS][tT]))(?::[0-9]+)?(?:/[^\\s\\u0000-\\u001f\\u007f\\\\?#]*)?(?![\\s\\S])"
+    },
+    "model": {"type": "string", "pattern": "\\S"},
+    "effort": {"enum": ["low", "medium", "high", "xhigh", "max", null]},
+    "env": {
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?![\\s\\S])",
+      "description": "Environment variable name, never the credential itself. Null means no authentication."
+    },
+    "retrieval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base_url", "model"],
+      "properties": {
+        "base_url": {"$ref": "#/$defs/endpoint"},
+        "model": {"$ref": "#/$defs/model"},
+        "api_key_env": {"$ref": "#/$defs/env", "default": null}
+      }
+    }
+  }
+}
