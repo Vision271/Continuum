@@ -372,6 +372,7 @@ def situation_steps(
     handoff_text: str = "",
     extra_segments: Sequence[str] = (),
     include_roam: bool = False,
+    fixed_only: bool = False,
     manifest: list[dict] | None = None,
 ) -> tuple[str, ...]:
     """Assemble segmented situation fragments for the given activity class.
@@ -384,7 +385,7 @@ def situation_steps(
     """
     cls = validate_activity_class(activity_class)
     parts: list[str] = []
-    alerts = schedule_alerts_step(profile, manifest=manifest)
+    alerts = "" if fixed_only else schedule_alerts_step(profile, manifest=manifest)
     if alerts:
         parts.append(alerts)
     try:
@@ -403,30 +404,10 @@ def situation_steps(
                 parts.append(_wrap_segment(cls, "roam", roam_text, source="pa/situation/roam.md"))
         except (OSError, ValueError, RuntimeError):
             pass
-    if cls == "chat":
-        raw_ids: Sequence[str]
-        if profile_ids:
-            raw_ids = profile_ids
-        elif profile_id:
-            raw_ids = (profile_id,)
-        else:
-            raw_ids = ("default",)
-        seen: set[str] = set()
-        for raw_id in raw_ids:
-            pid = (raw_id or "").strip()
-            if not pid or pid in seen:
-                continue
-            seen.add(pid)
-            prof = profile_step(profile, pid, manifest=manifest)
-            if prof:
-                parts.append(prof)
-            from .counterpart import counterpart_step
-            cp = counterpart_step(profile, pid, manifest=manifest)
-            if cp:
-                parts.append(cp)
-    else:
-        record(manifest, "profile", status="na")
-        record(manifest, "counterpart_situation", status="na")
+    if not fixed_only:
+        for _, text in counterpart_blocks(profile, cls, profile_ids or (profile_id or "default",), manifest):
+            if text:
+                parts.append(text)
     for fixed in CLASS_FIXED_SEGMENTS[cls]:
         if text := fixed.strip():
             parts.append(_wrap_segment(cls, "fixed", text))
@@ -436,6 +417,19 @@ def situation_steps(
     if isinstance(handoff_text, str) and (text := handoff_text.strip()):
         parts.append(text)
     return tuple(parts)
+
+
+def counterpart_blocks(profile: WorkspaceProfile, cls: str, ids: Sequence[str], manifest: list[dict] | None):
+    """Keep counterpart data out of non-chat contexts, including after a rebind."""
+    if cls != "chat":
+        record(manifest, "profile", status="na")
+        record(manifest, "counterpart_situation", status="na")
+        return
+    from .counterpart import counterpart_step
+    for pid in dict.fromkeys((value or "").strip() for value in ids):
+        if pid:
+            yield f"profile:{pid}", profile_step(profile, pid, manifest=manifest)
+            yield f"counterpart:{pid}", counterpart_step(profile, pid, manifest=manifest)
 
 
 def assemble_layers(

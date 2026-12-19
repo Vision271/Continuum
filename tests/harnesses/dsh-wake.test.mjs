@@ -129,10 +129,11 @@ function fixture(t, { withModel = true, failCreate = false } = {}) {
       source: { kind: 'user' },
       content: [{ type: 'text', text: 'hello' }],
     }
-    await hooks['agent/pre-step'](
+    const result = await hooks['agent/pre-step'](
       { agent, messages: [msg], step: 1, modelSelection: { provider: 'fake', model: 'offline' } },
       async () => ({ kind: 'enter', messages: [msg] }),
     )
+    return result.messages.find(m => m.source?.kind === 'pa-context')?.content[0].text || ''
   }
 
   return {
@@ -482,10 +483,8 @@ test('failed schedules surface in global situation schedule_alerts and pa_schedu
   assert.equal(listed.schedules.length, 1)
   assert.equal(listed.schedules[0].id, 'sch-dead1')
 
-  // Refresh foreground agent so Python sidecar zone_a (single source of truth) populates cache.
-  const fg2 = await fx.createForeground('session-fg-alerts-2')
-  await waitFor(() => fx.getPrompt(fg2).includes('<pa_situation class="global" part="schedule_alerts">'))
-  const prompt = fx.getPrompt(fg2)
+  assert.doesNotMatch(fx.getPrompt(fg), /schedule_alerts/)
+  const prompt = await fx.triggerUserTurn(fg)
   assert.match(prompt, /<pa_situation class="global" part="schedule_alerts">/)
   assert.match(prompt, /sch-dead1/)
   assert.match(prompt, /simulated fatal startup error/)

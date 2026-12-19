@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { materialDelta, refreshPrefix } from './context.js'
 
 export const name = 'pa-bridge'
 export const inject = ['systemPrompt', 'agents', 'workingDirectory', 'tools', 'commands']
@@ -97,7 +98,7 @@ function inferWakeActivityClass(sid, activeWakes, pendingWakeClasses) {
 
 const statusLabels = {
   included: '已装配', empty: '空白/无内容', missing: '缺失', error: '读取失败', filtered: '权限过滤',
-  budget: '超预算', na: '不适用', fallback: '回退', timeout: '超时',
+  budget: '超预算', na: '不适用', fallback: '回退', timeout: '超时', unchanged: '历史已有',
 }
 
 function charCount(text) {
@@ -347,6 +348,16 @@ class SidecarClient {
   }
 }
 
+// Presets can mount one bridge per agent. Broadcast invalidations, never
+// snapshots, across mounts in this process; each owner filters by workspace.
+const contextListeners = new Set()
+function markDirty(ws) {
+  for (const listener of contextListeners) listener.materials(ws)
+}
+async function refreshStable(ws, key) {
+  await Promise.all([...contextListeners].map(listener => listener.stable(ws, key)))
+}
+
 export function apply(ctx) {
   const sidecars = new Map()
   const zoneACache = new WeakMap()
@@ -366,28 +377,39 @@ export function apply(ctx) {
     snapshot[key] = { seq: ++snapshot.seq, label, activity, size, rows }
     snapshots.set(agent.session, snapshot)
   }
-  // A class is not a cache key: two chats may have different profiles and artifacts.
-  const revisions = new Map()
-  function markDirty(ws) {
-    revisions.set(ws, (revisions.get(ws) || 0) + 1)
+  const binding = new Set()
+  const materialVersions = new Map()
+  const listener = {
+    materials(ws) {
+      if (sidecars.has(ws)) materialVersions.set(ws, (materialVersions.get(ws) || 0) + 1)
+    },
+    stable: refreshBoundAgents,
+  }
+  contextListeners.add(listener)
+
+  async function refreshBoundAgents(ws, key) {
+    const cls = key.startsWith('situation/') ? key.slice('situation/'.length) : null
+    if (!cls && key !== 'self' && key !== 'interface/AGENTS') return
+    const tasks = []
+    for (const agent of new Set([...liveAgents.values(), ...binding])) {
+      const state = zoneACache.get(agent)
+      if (state?.ws !== ws || (cls && state.zone && state.zone.activity_class !== cls)) continue
+      state.revision++
+      tasks.push(refreshPrefix(state, getSidecar(ws)))
+    }
+    await Promise.all(tasks)
   }
 
-  function refreshPrefix(state) {
-    if (state.pending) return state.pending
-    const version = revisions.get(state.ws) || 0
-    state.pending = getSidecar(state.ws).call('zone_a', state.params, 3000).then(zone => {
-      if (!zone?.text?.trim()) throw new Error('empty zone_a')
-      state.zone = zone
-      state.version = version // A concurrent write leaves this result dirty.
-      state.failed = false
-    }).catch(err => {
-      state.failed = true
-      if (!state.zone) {
-        const reason = err?.code === 'SIDECAR_TIMEOUT' ? '超时（3 秒）' : '失败'
-        throw new Error(`PA 系统前缀装配${reason}，请检查 Sidecar 和工作区配置后重试。`)
-      }
-    }).finally(() => { state.pending = null })
-    return state.pending
+  async function readMaterials(agent, ws, client, signal) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const state = zoneACache.get(agent)
+      const version = materialVersions.get(ws)
+      const snapshot = await client.call('zone_a', { ...state.params, layer: 'materials' }, 3000)
+      signal?.throwIfAborted?.()
+      if (state !== zoneACache.get(agent) || version !== materialVersions.get(ws)) continue
+      return materialDelta(agent.session, snapshot)
+    }
+    throw new Error('PA 资料持续变化')
   }
 
   function bindPrefix(agent, ws, activityClass, activityId) {
@@ -395,9 +417,12 @@ export function apply(ctx) {
     if (activityClass && activityClass !== 'chat') params.activity_class = activityClass
     if (activityId) params.activity_id = activityId
     // Rebinding replaces the state object; a late response can only touch its old object.
-    const state = { ws, params, version: -1 }
+    const state = { ws, params, version: -1, revision: 0 }
     zoneACache.set(agent, state)
-    return refreshPrefix(state)
+    binding.add(agent)
+    return refreshPrefix(state, getSidecar(ws)).finally(() => {
+      if (zoneACache.get(agent) === state) binding.delete(agent)
+    })
   }
   const unclassified = new WeakSet()
   const activeJobs = new Set()
@@ -693,7 +718,7 @@ export function apply(ctx) {
       const state = zoneACache.get(agent)
       if (!state && !isPaWorkspace(ws)) return NEUTRAL_FALLBACK
       if (!state?.zone) throw new Error('PA 系统前缀未就绪，请重新进入活动或重试初始化。')
-      if (state.version !== (revisions.get(ws) || 0)) void refreshPrefix(state)
+      if (state.version !== state.revision) throw new Error('PA 系统前缀已失效，请等待写入完成或重新进入活动。')
       const { text, activity_class, manifest } = state.zone
       const size = charCount(text)
       observe(agent, 'prefix', '系统前缀', activity_class, size,
@@ -924,7 +949,7 @@ export function apply(ctx) {
     const decision = await next()
     if (decision.kind === 'reject' || (step === 1 && decision.messages.length === 0)) return decision
     const ws = workspaceForAgent(agent)
-    if (!isPaWorkspace(ws) || isSubagent(agent)) {
+    if (!isPaWorkspace(ws) || isAuxiliarySession(agent)) {
       if (step === 1) {
         setMaintenanceTurn(agent, null)
       }
@@ -966,6 +991,16 @@ export function apply(ctx) {
     const query = messages.map((m) => extractText(m?.content)).filter(Boolean).join('\n').slice(0, 4000)
     const recordStep = (size, rows) => observe(agent, step === 1 ? 'turn' : 'step', `pre-step ${step}`,
       activityLabels.get(agent.session) || inferWakeActivityClass(sid, activeWakes, pendingWakeClasses), size, rows)
+    // Read after enterMain has published the predecessor's brief. No material
+    // snapshot is reused across steps, even for an agent created long ago.
+    let materials
+    try {
+      materials = await readMaterials(agent, ws, client, signal)
+    } catch {
+      signal?.throwIfAborted?.()
+      materials = { blocks: ['<pa_context_status>本步资料刷新失败，旧资料未核实，请勿视为最新。</pa_context_status>'],
+        manifest: [{ name: 'materials', status: 'error', chars: 0 }] }
+    }
     try {
       const res = await client.call('pre_step', {
         session_id: sid,
@@ -975,14 +1010,18 @@ export function apply(ctx) {
         is_user_turn: isUserTurn,
         lease_id: entry?.lease?.lease_id,
         inline_handoff: offer?.inline,
-      }, 1800)
+      }, 1800).catch(() => {
+        closeJob(offer, 'claim_failed')
+        return { blocks: ['<pa_context_status>本步动态上下文装配失败，交接与召回未确认。</pa_context_status>'],
+          manifest: [{ name: 'pre_step', status: 'error', chars: 0 }] }
+      })
       signal?.throwIfAborted?.()
       if (offer) {
         if (res?.handoff_consumed) closeJob(offer, 'claimed')
         else closeJob(offer, 'stale')
       }
-      const blocks = Array.isArray(res?.blocks) ? res.blocks.filter(Boolean) : []
-      const rows = [...(res?.manifest || [])]
+      const blocks = [...materials.blocks, ...(res?.blocks || []).filter(Boolean)]
+      const rows = [...materials.manifest, ...(res?.manifest || [])]
       const queuedSit = pendingSituation.get(agent.session)
       if (Array.isArray(queuedSit) && queuedSit.length > 0) {
         rows.push({ name: 'activity.enter', status: 'included', chars: charCount(queuedSit.join('\n\n')) })
@@ -998,8 +1037,6 @@ export function apply(ctx) {
           ? 'retryable=false（前驱会话当前不可定位）'
           : `retryable=true（源会话仍在，若该缺口影响当前回答，可主动调用 handoff_retry 重做这一次接力；最多重试 ${HANDOFF_RETRY_MAX_ATTEMPTS} 次，收到终态或失败后不要循环重试）`
         blocks.push(`<pa_context_status>本次接力失败（status=failed ${detail}；${source}；coverage=unknown；${retryHint}），已停止等待，前驱会话中未写入长期记忆的内容尚未恢复。若该缺口影响当前回答，请简短告知对方；不要原样播报诊断字段。</pa_context_status>`)
-      }
-      if (blocks.at(-1)?.startsWith('<pa_context_status>')) {
         rows.push({ name: 'handoff.warning', status: 'included', chars: charCount(blocks.at(-1)) })
       }
       if (blocks.length === 0) {
@@ -1009,7 +1046,8 @@ export function apply(ctx) {
       const text = blocks.join('\n\n')
       const injected = createUserMessage({
         content: [{ type: 'text', text }],
-        source: { kind: 'pa-context' },
+        source: { kind: 'pa-context', ...(materials.changes && Object.keys(materials.changes).length
+          ? { paMaterials: materials.changes } : {}) },
       })
       if (offer && res?.handoff_consumed) {
         trace(offer, 'staged', `step=${step}`)
@@ -1809,7 +1847,8 @@ export function apply(ctx) {
         const ws = workspaceForAgent(exec?.agent)
         if (!isPaWorkspace(ws)) throw new Error('PA is not attached to this workspace')
         const result = await getSidecar(ws).call('tool_call', { name: toolName, arguments: args }, 15000)
-        if (toolName === 'self_set' || toolName === 'memory_profile_set') markDirty(ws)
+        if (toolName === 'self_set') await refreshStable(ws, 'self')
+        if (toolName === 'memory_profile_set') markDirty(ws)
         return { json: JSON.stringify(result) }
       },
     }, { when: toolWhen }), `pa-bridge.tool.${toolName}`)
@@ -1975,7 +2014,7 @@ export function apply(ctx) {
     ['prompt_asset_get', 'prompt_assets_get', 'Read an allowlisted customizable prompt asset under pa/ (returns empty content when missing).', {
       key: { type: 'string', description: 'Allowlisted key: self, situation/chat, situation/autonomous, situation/router, situation/roam, guidance/wake, guidance/wake_tick, guidance/handoff, guidance/brief, guidance/memory, or interface/AGENTS.' },
     }, ['key']],
-    ['prompt_asset_set', 'prompt_assets_set', 'Write an allowlisted customizable prompt asset under pa/ (preserves PA:LOCKED blocks; cached prefixes refresh asynchronously). Cannot modify engineering protocol files.', {
+    ['prompt_asset_set', 'prompt_assets_set', 'Write an allowlisted customizable prompt asset under pa/ (preserves PA:LOCKED blocks; waits for affected stable prefixes). Cannot modify engineering protocol files.', {
       key: { type: 'string', description: 'Allowlisted key: self, situation/chat, situation/autonomous, situation/router, situation/roam, guidance/wake, guidance/wake_tick, guidance/handoff, guidance/brief, guidance/memory, or interface/AGENTS.' },
       content: { type: 'string', description: 'Plain UTF-8 Markdown/text content (empty string clears the optional asset).' },
     }, ['key', 'content']],
@@ -2048,7 +2087,8 @@ export function apply(ctx) {
           ? { ...args, session_id: exec.agent.session.id, activity_class: scope?.activity_class }
           : args
         const result = await getSidecar(ws).call(rpcMethod, argsWithSession, 15000)
-        if ((toolName === 'prompt_asset_set' || toolName === 'counterpart_situation_upsert' || toolName === 'counterpart_situation_archive' || toolName === 'anchors_set' || toolName === 'resource_catalog_upsert' || toolName === 'resource_catalog_remove' || toolName === 'artifact_record') && result?.ok) {
+        if (toolName === 'prompt_asset_set' && result?.ok) await refreshStable(ws, args.key)
+        if ((toolName === 'counterpart_situation_upsert' || toolName === 'counterpart_situation_archive' || toolName === 'anchors_set' || toolName === 'resource_catalog_upsert' || toolName === 'resource_catalog_remove' || toolName === 'artifact_record') && result?.ok) {
           markDirty(ws)
         }
         return { json: JSON.stringify(result) }
@@ -2232,8 +2272,8 @@ export function apply(ctx) {
       } catch (err) { rpc = err.code === 'SIDECAR_TIMEOUT' ? '响应超时' : '查询失败' }
     }
     const state = zoneACache.get(agent)
-    const cache = state?.pending ? '刷新中' : state?.failed ? (state.zone ? '刷新失败，沿用旧值' : '装配失败')
-      : !state?.zone ? '未就绪' : state.version === (revisions.get(ws) || 0) ? '已就绪' : '待刷新'
+    const cache = state?.pending ? '刷新中' : state?.failed ? '装配失败'
+      : !state?.zone ? '未就绪' : state.version === state.revision ? '已就绪' : '待刷新'
     const snap = snapshots.get(session)
     const recall = snap?.turn?.rows.find(row => row.name === 'recall')
     const index = { readable: '可读', missing: '不存在', error: '读取失败', disabled: '未启用' }
@@ -2724,6 +2764,7 @@ export function apply(ctx) {
   }), 'pa-bridge.command.pa-handoff')
 
   ctx.on('dispose', () => {
+    contextListeners.delete(listener)
     for (const job of activeJobs) closeJob(job, 'unloaded')
     syncMaintenanceTools(false)
     if (restrictDispose) {

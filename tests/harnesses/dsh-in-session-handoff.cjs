@@ -89,6 +89,7 @@ module.exports = async function probeInSessionHandoff({ load, Context, model, br
         index: 0,
         text: JSON.stringify({
           title: '真实宿主原会话收束',
+          brief: 'SYNTH_BRIEF_ONCE',
           summary: '真实宿主 C+ 收束便签：下一步在 B 窗口继续核验。',
         }),
       }
@@ -96,6 +97,12 @@ module.exports = async function probeInSessionHandoff({ load, Context, model, br
       return
     }
     const serialized = JSON.stringify(opts.messages)
+    if (serialized.includes('更新测试自我') && !serialized.includes('edit-self')) {
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'edit-self',
+        name: 'self_set', arguments: JSON.stringify({ content: 'SYNTH_SELF_REFRESHED' }) } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      return
+    }
     if (serialized.includes('继续 B 窗口')) {
       nextWindowPrompt = serialized
     }
@@ -200,7 +207,29 @@ module.exports = async function probeInSessionHandoff({ load, Context, model, br
     assert.match(nextWindowPrompt, /真实宿主 C\+ 收束便签/)
     assert.ok(!fs.existsSync(slotPath))
 
-    console.log('PASS real DSH: prefix reuse, no-log tools, memory+handoff+title, status overview and context')
+    const profilePath = path.join(ws, 'pa', 'memory', 'advisor', 'profile.md')
+    fs.writeFileSync(profilePath, 'SYNTH_PROFILE_ONCE')
+    for (const text of ['查看资料变化', '资料没有变化']) {
+      b.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
+      await b.whenIdle()
+    }
+    const visible = b.session.deriveMessages()
+    assert.equal(visible.filter(m => m.role === 'system').length, 1)
+    assert.doesNotMatch(JSON.stringify(visible.filter(m => m.role === 'system')), /SYNTH_/)
+    for (const marker of ['SYNTH_BRIEF_ONCE', 'SYNTH_PROFILE_ONCE']) {
+      assert.equal(visible.filter(m => m.source?.paMaterials && JSON.stringify(m.content).includes(marker)).length, 1)
+      assert.equal(nextWindowPrompt.split(marker).length, 2)
+    }
+
+    // A and B have separate bridge scopes. A stable write in B must be
+    // visible in A's next request, not one step later.
+    b.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '更新测试自我' }] }))
+    await b.whenIdle()
+    a.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '检查跨窗口刷新' }] }))
+    await a.whenIdle()
+    const systems = capturedRequests.at(-1).messages.filter(m => m.role === 'system')
+    assert.match(JSON.stringify(systems.at(-1)), /SYNTH_SELF_REFRESHED/)
+    console.log('PASS real DSH: prefix reuse, material deltas, cross-mount refresh, no-log tools, memory+handoff+title, status overview and context')
   } finally {
     for (const h of handles) await h.dispose()
     await pctx.scope?.dispose?.()

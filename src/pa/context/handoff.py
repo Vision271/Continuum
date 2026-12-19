@@ -43,7 +43,7 @@ def _injection_pattern(tags: tuple[str, ...]) -> re.Pattern[str]:
 
 
 _STRIPPED_TAGS = (
-    "pa_memory", "pa_zone_a", "pa_self", "pa_life", "pa_user_profile", "pa_life_anchors",
+    "pa_memory", "pa_zone_a", "pa_self", "pa_life", "pa_user_profile", "pa_life_anchors", "pa_material",
     "pa_situation", "pa_guidance", "pa_interface", "pa_time", "pa_pending_rename", "self_context",
 )
 _INJECTION = _injection_pattern(("pa_handoff", *_STRIPPED_TAGS))

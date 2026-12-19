@@ -7,6 +7,7 @@ import { join, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { apply } from '../../src/pa/harnesses/dsh/bundle/index.js'
+import { refreshPrefix } from '../../src/pa/harnesses/dsh/bundle/context.js'
 
 function fixture(t) {
   const ws = mkdtempSync(join(workRoot(), 'continuum-routing-'))
@@ -47,7 +48,7 @@ function fixture(t) {
         return
       }
       yield { type: 'text', text: summary && controls.badJson ? 'PRIVATE_INVALID_JSON' : JSON.stringify(summary
-        ? { title: 'Routing', summary: '来自主线的摘要' }
+        ? { title: 'Routing', summary: '来自主线的摘要', brief: controls.brief }
         : { entries: [], daily_note: '主线测试' }) }
       if (!(summary && controls.eof)) yield { type: 'finish', reason: { kind: 'stop' } }
     } },
@@ -112,12 +113,12 @@ function fixture(t) {
     }, async () => ({ kind: options.reject ? 'reject' : 'enter', messages: [...messages, { source: { kind: 'runtime-context' } }] }))
     if (options.reject) return ''
     const log = history.get(agent.session.id) || []
-    for (const data of messages) log.push({ type: 'user/message', data })
+    for (const data of decision.messages.filter(m => m.role === 'user')) log.push({ type: 'user/message', data })
     log.push({ type: 'assistant/message', data: { message: { content: '已经记录完毕。' } } })
     history.set(agent.session.id, log)
     return decision.messages.find(m => m.source?.kind === 'pa-context')?.content[0].text || ''
   }
-  return { create, step, requests, observed, controls, slot, write, state,
+  return { create, step, requests, observed, controls, slot, write, state, history,
     dispose: agent => hooks['agent/disposed']?.({ agent }),
     active: () => existsSync(state) ? JSON.parse(readFileSync(state)).active : null }
 }
@@ -187,7 +188,7 @@ test('/pa-status does not mistake a cache refresh for an observed assembly', asy
   assert.ok(report.includes(`合计 ${[...prefix].length + [...body].length} 字符`), report)
 })
 
-test('overview is read-only and dirty prefixes refresh without dropping the previous value', async t => {
+test('overview is read-only and anchors update only the next material delta', async t => {
   const f = fixture(t)
   const agent = f.create('overview')
   const status = async () => (await f.controls['pa-status']({ agent })).text
@@ -199,11 +200,11 @@ test('overview is read-only and dirty prefixes refresh without dropping the prev
   assert.match(await status(), /已响应[\s\S]*长期记忆：开启[\s\S]*自动召回：关闭[\s\S]*已就绪/)
   assert.equal(f.controls['pa-status']({ agent, rawInput: 'bogus' }).kind, 'error')
   await f.controls.anchors_set({ content: 'PRIVATE_ANCHOR' }, { agent })
-  assert.match(await status(), /待刷新/)
+  assert.match(await status(), /缓存：已就绪/)
   assert.equal(prefix(), old)
+  assert.match(await f.step(agent, [], { step: 2 }), /PRIVATE_ANCHOR/)
+  assert.doesNotMatch(await f.step(agent, ['user']), /PRIVATE_ANCHOR/)
   assert.equal(prefix(), old)
-  await waitFor(async () => (await status()).includes('缓存：已就绪'))
-  assert.match(prefix(), /PRIVATE_ANCHOR/)
   assert.doesNotMatch(await status(), /PRIVATE_ANCHOR/)
   const res = await f.controls.manual({ agent })
   assert.equal(res.kind, 'success', res.text)
@@ -214,28 +215,61 @@ test('overview is read-only and dirty prefixes refresh without dropping the prev
   assert.deepEqual(readFileSync(handoff), before)
 })
 
-test('failed refresh preserves old prefix, retries on demand and never borrows another chat', async t => {
+test('first inference after cross-session edits sees the new profile and just-published brief', async t => {
   const f = fixture(t)
-  const agent = f.create('retry-zone')
+  const previous = f.create('prior')
+  await f.step(previous, ['user'])
+  await f.controls.memory_profile_set({ content: 'OLD_PROFILE' }, { agent: previous })
+  const agent = f.create('preloaded')
   await agent.ready
-  const status = async () => (await f.controls['pa-status']({ agent })).text
-  const prefix = () => f.controls.prefix({ agent })
-  await waitFor(async () => (await status()).includes('缓存：已就绪'))
-  const previous = prefix()
-  await f.controls.anchors_set({ content: 'UPDATED' }, { agent })
-  const path = join(agent.session.header.cwd, 'pa', 'profile.json')
-  const original = readFileSync(path)
-  writeFileSync(path, '{invalid')
-  assert.equal(prefix(), previous)
-  await waitFor(async () => (await status()).includes('刷新失败，沿用旧值'))
-  writeFileSync(path, original)
-  assert.equal(prefix(), previous)
-  await waitFor(async () => (await status()).includes('缓存：已就绪'))
-  assert.match(prefix(), /UPDATED/)
-  const cold = f.create('cold-chat')
-  assert.throws(() => f.controls.prefix({ agent: cold }), /未就绪/)
-  await cold.ready
-  assert.match(f.controls.prefix({ agent: cold }), /UPDATED/)
+  const stable = f.controls.prefix({ agent })
+  assert.doesNotMatch(stable, /OLD_PROFILE|<pa_life kind=/)
+  await f.controls.memory_profile_set({ content: 'NEW_PROFILE' }, { agent: previous })
+  f.controls.brief = 'FRESH_BRIEF'
+  const first = await f.step(agent, ['user'])
+  assert.match(first, /NEW_PROFILE/)
+  assert.match(first, /FRESH_BRIEF/)
+  assert.doesNotMatch(first, /OLD_PROFILE/)
+  for (let i = 0; i < 2; i++) {
+    assert.doesNotMatch(await f.step(agent, ['user']), /pa_material/)
+    assert.equal(f.controls.prefix({ agent }), stable)
+  }
+  await f.controls.memory_profile_set({ content: 'NEXT_PROFILE' }, { agent: previous })
+  const update = await f.step(agent, ['user'])
+  assert.match(update, /NEXT_PROFILE/)
+  assert.doesNotMatch(update, /FRESH_BRIEF/)
+  // A partial compaction drops the brief but retains the last profile update.
+  f.history.get('preloaded').splice(0, 3)
+  const restored = await f.step(agent, ['user'])
+  assert.match(restored, /FRESH_BRIEF/)
+  assert.doesNotMatch(restored, /NEXT_PROFILE/)
+  await f.controls.memory_profile_set({ content: '' }, { agent })
+  assert.match(await f.step(agent, ['user']), /先前同名资料已失效/)
+  assert.doesNotMatch(await f.step(agent, ['user']), /pa_material/)
+})
+
+test('stable writes finish refresh for every bound agent before returning', async t => {
+  const f = fixture(t)
+  const agents = [f.create('one'), f.create('two')]
+  await Promise.all(agents.map(a => a.ready))
+  await f.controls.self_set({ content: 'NEW_SELF' }, { agent: agents[0] })
+  for (const agent of agents) assert.match(f.controls.prefix({ agent }), /NEW_SELF/)
+})
+
+test('prefix reads coalesce, retry concurrent edits and reject failed refresh', async () => {
+  const state = { revision: 0 }
+  let calls = 0
+  const client = { async call() { return { text: `snapshot-${++calls}` } } }
+  const first = refreshPrefix(state, client)
+  state.revision++
+  await Promise.all([first, refreshPrefix(state, client)])
+  assert.equal(calls, 2)
+  assert.equal(state.zone.text, 'snapshot-2')
+  state.revision++
+  await assert.rejects(refreshPrefix(state, { async call() { throw Error('offline') } }), /装配失败/)
+  assert.notEqual(state.version, state.revision)
+  await refreshPrefix(state, client)
+  assert.equal(state.zone.text, 'snapshot-3')
 })
 
 test('activity entry, roam and explicit artifact lookup use different scopes', async t => {
@@ -248,10 +282,12 @@ test('activity entry, roam and explicit artifact lookup use different scopes', a
   const list = async args => JSON.parse((await f.controls.artifact_list(args, { agent })).json).items
   await f.controls.artifact_record({ path: 'note.md', activity_id: 'focus' }, { agent })
   assert.equal((await enter('enter focus class=autonomous')).kind, 'success')
-  assert.match(f.controls.prefix({ agent }), /note\.md/)
+  assert.doesNotMatch(f.controls.prefix({ agent }), /note\.md/)
+  assert.match(await f.step(agent, ['user']), /note\.md/)
   assert.equal((await list({})).length, 1)
   assert.equal((await enter('roam')).kind, 'success')
   assert.doesNotMatch(f.controls.prefix({ agent }), /note\.md|PRIVATE_CONTENT/)
+  assert.doesNotMatch(await f.step(agent, ['user']), /note\.md|PRIVATE_CONTENT/)
   assert.deepEqual(await list({}), [])
   assert.equal((await list({ activity_id: 'focus' })).length, 1)
 })

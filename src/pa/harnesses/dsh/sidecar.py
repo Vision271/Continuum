@@ -196,7 +196,27 @@ class SidecarServer:
         )
         profile_ids = list(bound.profile_ids) if bound and bound.profile_ids else None
         manifest: list[dict] = []
-        parts = list(situation.assemble_layers(profile, activity_class, profile_ids=profile_ids, manifest=manifest))
+        layer = params.get("layer", "combined")
+        if layer not in ("combined", "stable", "materials"):
+            raise ValueError("unknown context layer")
+        if layer == "materials":
+            from pa.context.resources import resource_catalog_step
+            from pa.context.artifacts import artifacts_step
+            modules = {
+                "anchors": situation.life_anchor_step(profile, manifest=manifest),
+                **dict(situation.counterpart_blocks(profile, activity_class, profile_ids or ["default"], manifest)),
+                "recent": situation.recent_activity_step(profile, manifest=manifest),
+                "alerts": situation.schedule_alerts_step(profile, manifest=manifest),
+                "resources": resource_catalog_step(self.layout, activity_class, manifest=manifest),
+                "artifacts": artifacts_step(self.layout, activity_id=resolved_aid, tz=profile.tz, manifest=manifest),
+            }
+            return {"modules": modules, "manifest": manifest, "activity_class": activity_class,
+                    "activity_id": resolved_aid, "namespace": profile.memory_namespace or ""}
+        if layer == "stable":
+            parts = [*situation.self_steps(profile, manifest=manifest),
+                     *situation.situation_steps(profile, activity_class, fixed_only=True, manifest=manifest)]
+        else:
+            parts = list(situation.assemble_layers(profile, activity_class, profile_ids=profile_ids, manifest=manifest))
         rules_path = Path(__file__).resolve().parents[1] / "templates" / "rules" / "AGENTS.md"
         if rules_path.is_file():
             rules_text = rules_path.read_text(encoding="utf-8").strip()
@@ -209,14 +229,18 @@ class SidecarServer:
         prefs = situation.interface_preferences_step(self.layout, manifest=manifest)
         if prefs:
             parts.append(prefs)
-        from pa.context.resources import resource_catalog_step
-        catalog = resource_catalog_step(self.layout, activity_class, manifest=manifest)
-        if catalog:
-            parts.append(catalog)
-        from pa.context.artifacts import artifacts_step
-        arts = artifacts_step(self.layout, activity_id=resolved_aid, tz=profile.tz, manifest=manifest)
-        if arts:
-            parts.append(arts)
+        if layer == "combined":
+            from pa.context.resources import resource_catalog_step
+            catalog = resource_catalog_step(self.layout, activity_class, manifest=manifest)
+            if catalog:
+                parts.append(catalog)
+            from pa.context.artifacts import artifacts_step
+            arts = artifacts_step(self.layout, activity_id=resolved_aid, tz=profile.tz, manifest=manifest)
+            if arts:
+                parts.append(arts)
+        elif any(row["status"] in ("error", "budget") or
+                 (row["name"] == "protocol" and row["status"] != "included") for row in manifest):
+            raise ValueError("required prompt assembly failed")
         return {
             "text": "\n\n".join(parts),
             "manifest": manifest,
