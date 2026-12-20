@@ -626,9 +626,12 @@ class MemoryStore:
                 entry = get_entry(entry_id, path)
                 entity_hits = query_terms.intersection(index.tokens(" ".join((entry.title, *entry.entities))))
                 body_hits = query_terms.intersection(index.tokens(entry.content))
+                title_weight = sum(weights[t] for t in entity_hits)
+                body_weight = sum(weights[t] for t in body_hits - entity_hits)
                 matched = entity_hits | body_hits
-                matched_weight = sum(weights[t] * (3.0 if t in entity_hits else 1.0) for t in matched)
-                relevance = min(1.0, matched_weight / denom) if denom > 0 else 0.0
+                matched_weight = 3.0 * title_weight + body_weight
+                adjusted_denom = denom + 2.0 * title_weight
+                relevance = min(1.0, matched_weight / adjusted_denom) if adjusted_denom > 0 else 0.0
                 if matched_weight >= min_matched_weight and relevance >= self.min_score:
                     lexical_raw.append((entry, relevance, max(0.0, -float(raw_bm25))))
                     if matched & proper_nouns:
