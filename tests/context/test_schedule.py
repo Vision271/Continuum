@@ -93,6 +93,33 @@ class ScheduleAndRecentActivityTests(unittest.TestCase):
         self.assertFalse(self.schedules.cancel(entry.id))
         self.assertIsNone(self.schedules.get(entry.id))
 
+    def test_reasoning_effort_create_update_and_clear(self) -> None:
+        t0 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+        entry = self.schedules.create("once", when="+30m", reasoning_effort="HIGH", note="deep", now=t0)
+        self.assertEqual(entry.reasoning_effort, "high")
+
+        with self.assertRaisesRegex(ValueError, "invalid reasoning_effort"):
+            self.schedules.create("once", when="+30m", reasoning_effort="turbo", now=t0)
+
+        # Updating only reasoning_effort/note keeps next_run_at intact.
+        updated = self.schedules.update(entry.id, reasoning_effort="low", note="quick", now=t0 + timedelta(minutes=5))
+        self.assertEqual(updated.reasoning_effort, "low")
+        self.assertEqual(updated.note, "quick")
+        self.assertEqual(updated.next_run_at, entry.next_run_at)
+
+        # Clearing reasoning_effort with None inherits default.
+        cleared = self.schedules.update(entry.id, reasoning_effort=None, now=t0 + timedelta(minutes=6))
+        self.assertIsNone(cleared.reasoning_effort)
+
+        # Updating when recomputes next_run_at.
+        rescheduled = self.schedules.update(entry.id, when="+60m", now=t0 + timedelta(minutes=10))
+        self.assertEqual(rescheduled.next_run_at, (t0 + timedelta(minutes=70)).isoformat())
+
+        # Completed schedules cannot be updated.
+        self.schedules.claim_due(now=t0 + timedelta(minutes=80))
+        with self.assertRaisesRegex(ValueError, "cannot update completed schedule"):
+            self.schedules.update(entry.id, reasoning_effort="max", now=t0 + timedelta(minutes=81))
+
     def test_handoff_brief_and_recent_activity_per_id_budget(self) -> None:
         body, title, brief = handoff.parse_handoff_json(
             '{"title":"聊调度","brief":"刚定完自主唤醒方案","summary":"详细交接内容"}'

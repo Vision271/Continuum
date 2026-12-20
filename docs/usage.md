@@ -43,7 +43,8 @@
   - `kind: "once"`：`when` 填 ISO-8601 时间或相对偏移（如 `+30m`、`+2h`、`+1d`）
   - `kind: "recurring"`：5 段 cron（`when`）与正整数 `interval_minutes` 二选一。同时指定会报错，不创建任务。一次性或 cron 调度请省略 `interval_minutes`，或传 `null`。
   - `target_activity_id`：留空为**开放唤醒**（新建干净 `router` 会话自主选择去向）；指定则为**定向唤醒**（直接进入该活动）
-  - `note`：简短唤醒备注；`max_rounds`：可选最大续轮数（1～10，默认 5）；`force_new_session`：可选，设为 `true` 时强制开新会话（用于验证 handoff 恢复而非复用旧会话）
+  - `note`：简短唤醒备注；`max_rounds`：可选最大续轮数（1～10，默认 5）；`force_new_session`：可选，设为 `true` 时强制开新会话（用于验证 handoff 恢复而非复用旧会话）；`reasoning_effort`：可选推理强度（`low` / `medium` / `high` / `xhigh` / `max`），省略或传 `null` 时沿用默认模型选择，并在同一唤醒链的 `router` → 活动/`roam` 或 `rollover` 交接中继承
+- `pa_schedule_update`：按 `schedule_id` 更新已有计划（已完成/已过期计划不可改），未传入的字段保持不变，传入 `null` 可清空可选字段（如 `target_activity_id`、`max_rounds`、`reasoning_effort`）
 - `pa_schedule_list` / `pa_schedule_pause` / `pa_schedule_resume` / `pa_schedule_cancel`
   - 暂停后恢复对周期任务会从当前时间重算下一次执行时间，**不会补发风暴**。
 - `wake_yield`：

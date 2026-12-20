@@ -18,6 +18,8 @@ from .activity import validate_activity_id
 
 SCHEDULE_KINDS = ("once", "recurring")
 SCHEDULE_STATUSES = ("active", "paused", "completed", "expired", "failed")
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_UNSET: Any = object()
 DEFAULT_MAX_ROUNDS = 5
 MAX_ALLOWED_ROUNDS = 10
 DEFAULT_MAX_RETRIES = 3
@@ -47,6 +49,22 @@ def _clean_note(value: object) -> str:
         return ""
     cleaned = " ".join(value.replace("\x00", "").split()).strip()
     return cleaned if len(cleaned) <= _MAX_NOTE_CHARS else cleaned[:_MAX_NOTE_CHARS - 1].rstrip() + "…"
+
+
+def _normalize_reasoning_effort(value: object, *, strict: bool = True) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned in REASONING_EFFORTS:
+            return cleaned
+    if strict:
+        raise ValueError(
+            f"invalid reasoning_effort: {value!r}; expected one of {', '.join(REASONING_EFFORTS)}"
+        )
+    return None
 
 
 def _parse_cron_field(field: str, low: int, high: int) -> set[int]:
@@ -185,6 +203,7 @@ class ScheduleEntry:
     note: str = ""
     max_rounds: int | None = None
     force_new_session: bool = False
+    reasoning_effort: str | None = None
     next_run_at: str | None = None
     last_run_at: str | None = None
     retry_count: int = 0
@@ -222,6 +241,7 @@ class ScheduleEntry:
             note=_clean_note(data.get("note", "")),
             max_rounds=max_rounds,
             force_new_session=bool(data.get("force_new_session", False)),
+            reasoning_effort=_normalize_reasoning_effort(data.get("reasoning_effort"), strict=False),
             next_run_at=data.get("next_run_at") if isinstance(data.get("next_run_at"), str) else None,
             last_run_at=data.get("last_run_at") if isinstance(data.get("last_run_at"), str) else None,
             retry_count=data["retry_count"] if type(data.get("retry_count")) is int and data["retry_count"] >= 0 else 0,
@@ -279,6 +299,7 @@ class ScheduleStore:
         note: str = "",
         max_rounds: int | None = None,
         force_new_session: bool = False,
+        reasoning_effort: str | None = None,
         now: datetime | None = None,
         tz: tzinfo | None = None,
     ) -> ScheduleEntry:
@@ -287,6 +308,7 @@ class ScheduleStore:
         ref = _now_utc(now)
         sid = validate_schedule_id(schedule_id) if schedule_id is not None else f"sch-{uuid.uuid4().hex[:12]}"
         target = validate_activity_id(target_activity_id) if target_activity_id else None
+        effort = _normalize_reasoning_effort(reasoning_effort, strict=True)
         clamped_rounds: int | None = None
         if max_rounds is not None:
             if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
@@ -311,6 +333,7 @@ class ScheduleStore:
             note=_clean_note(note),
             max_rounds=clamped_rounds,
             force_new_session=bool(force_new_session),
+            reasoning_effort=effort,
             next_run_at=next_at.isoformat(),
             last_run_at=None,
             created_at=stamp,
@@ -344,6 +367,83 @@ class ScheduleStore:
             return []
         items, _ = self._read_locked()
         return [item for item in items if status is None or item.status == status]
+
+    def update(
+        self,
+        schedule_id: str,
+        *,
+        when: str | None = _UNSET,
+        interval_minutes: int | None = _UNSET,
+        target_activity_id: str | None = _UNSET,
+        note: str = _UNSET,
+        max_rounds: int | None = _UNSET,
+        force_new_session: bool = _UNSET,
+        reasoning_effort: str | None = _UNSET,
+        now: datetime | None = None,
+        tz: tzinfo | None = None,
+    ) -> ScheduleEntry:
+        sid = validate_schedule_id(schedule_id)
+        ref = _now_utc(now)
+        stamp = ref.isoformat()
+        if target_activity_id is not _UNSET:
+            target_val = validate_activity_id(target_activity_id) if target_activity_id else None
+        if max_rounds is not _UNSET:
+            if max_rounds is None:
+                rounds_val = None
+            elif isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
+                raise ValueError("max_rounds must be a positive integer")
+            else:
+                rounds_val = min(max_rounds, MAX_ALLOWED_ROUNDS)
+        if reasoning_effort is not _UNSET:
+            effort_val = _normalize_reasoning_effort(reasoning_effort, strict=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(self._lock_path) as locked:
+            if not locked:
+                raise BlockingIOError("schedules file is busy")
+            items, raw = self._read_locked()
+            found: ScheduleEntry | None = None
+            updated: list[ScheduleEntry] = []
+            for item in items:
+                if item.id != sid:
+                    updated.append(item)
+                    continue
+                if item.status in ("completed", "expired"):
+                    raise ValueError(f"cannot update {item.status} schedule: {sid!r}")
+                fields = item.to_dict()
+                timing_changed = False
+                if when is not _UNSET:
+                    fields["when"] = when.strip() or None if isinstance(when, str) else None
+                    timing_changed = True
+                if interval_minutes is not _UNSET:
+                    fields["interval_minutes"] = interval_minutes
+                    timing_changed = True
+                if target_activity_id is not _UNSET:
+                    fields["target_activity_id"] = target_val
+                if note is not _UNSET:
+                    fields["note"] = _clean_note(note)
+                if max_rounds is not _UNSET:
+                    fields["max_rounds"] = rounds_val
+                if force_new_session is not _UNSET:
+                    fields["force_new_session"] = bool(force_new_session)
+                if reasoning_effort is not _UNSET:
+                    fields["reasoning_effort"] = effort_val
+                if timing_changed:
+                    fields["next_run_at"] = compute_next_run(
+                        item.kind,
+                        when=fields["when"],
+                        interval_minutes=fields["interval_minutes"],
+                        after=ref,
+                        tz=tz,
+                    ).isoformat()
+                elif item.kind == "once" and interval_minutes is not _UNSET and interval_minutes is not None:
+                    raise ValueError("interval_minutes is only valid for recurring schedules")
+                fields["updated_at"] = stamp
+                found = ScheduleEntry(**fields)
+                updated.append(found)
+            if found is None:
+                raise KeyError(f"schedule not found: {sid!r}")
+            self._write_locked(updated, original=raw)
+            return found
 
     def pause(self, schedule_id: str, *, now: datetime | None = None) -> ScheduleEntry:
         sid = validate_schedule_id(schedule_id)

@@ -561,3 +561,44 @@ test('router yield(activity, activity_id="roam") enters roam mode without crashi
   assert.match(roamText, /自由漫游（roam/)
   assert.match(roamText, /just wandering/)
 })
+
+test('schedule reasoning_effort applies on wake and is inherited across router -> roam', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fx = fixture(t)
+  const fg = await fx.createForeground('session-fg-effort')
+
+  const createdRaw = await fx.tools.get('pa_schedule_create').execute({
+    kind: 'once',
+    when: '+1s',
+    note: 'effort test',
+    reasoning_effort: 'high',
+  }, { agent: fg })
+  const created = JSON.parse(createdRaw.json).schedule
+  assert.equal(created.reasoning_effort, 'high')
+
+  const updatedRaw = await fx.tools.get('pa_schedule_update').execute({
+    schedule_id: created.id,
+    reasoning_effort: 'low',
+  }, { agent: fg })
+  const updated = JSON.parse(updatedRaw.json).schedule
+  assert.equal(updated.reasoning_effort, 'low')
+  assert.equal(updated.next_run_at, created.next_run_at)
+
+  await sleep(1100)
+  t.mock.timers.tick(30000)
+  await waitFor(() => fx.createdWakeAgents.length >= 1 && fx.followups.length >= 1)
+
+  const router = fx.createdWakeAgents[0]
+  assert.equal(router.model.current().reasoningEffort, 'low')
+
+  await fx.tools.get('wake_yield').execute({
+    target: 'activity',
+    activity_id: 'roam',
+    note: 'inherit effort',
+  }, { agent: router })
+  fx.hooks['session/event'](router.session, { type: 'turn/end', data: {} })
+  await waitFor(() => fx.createdWakeAgents.length >= 2 && fx.followups.length >= 2)
+
+  const roam = fx.createdWakeAgents[1]
+  assert.equal(roam.model.current().reasoningEffort, 'low')
+})

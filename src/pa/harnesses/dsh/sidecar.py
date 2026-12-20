@@ -823,8 +823,26 @@ class SidecarServer:
             note=str(params.get("note", "")),
             max_rounds=params.get("max_rounds"),
             force_new_session=bool(params.get("force_new_session", False)),
+            reasoning_effort=params.get("reasoning_effort"),
             tz=profile.tz,
         )
+        return {"schedule": entry.to_dict()}
+
+    def handle_schedule_update(self, params: dict) -> dict:
+        profile = load_profile(self.workspace)
+        kwargs: dict = {"tz": profile.tz}
+        for key in (
+            "when",
+            "interval_minutes",
+            "target_activity_id",
+            "note",
+            "max_rounds",
+            "force_new_session",
+            "reasoning_effort",
+        ):
+            if key in params:
+                kwargs[key] = params[key]
+        entry = self._schedules.update(str(params["schedule_id"]), **kwargs)
         return {"schedule": entry.to_dict()}
 
     def handle_schedule_list(self, params: dict) -> dict:
@@ -1134,6 +1152,8 @@ class SidecarServer:
                 result = self.handle_activity_record_recent(params)
             elif method == "schedule_create":
                 result = self.handle_schedule_create(params)
+            elif method == "schedule_update":
+                result = self.handle_schedule_update(params)
             elif method == "schedule_list":
                 result = self.handle_schedule_list(params)
             elif method == "schedule_pause":

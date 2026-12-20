@@ -1299,6 +1299,20 @@ export function apply(ctx) {
       } catch { /* fall back to creating a fresh session */ }
     }
 
+    if (reused && modelSelection?.reasoningEffort && typeof agent.model?.select === 'function') {
+      try {
+        const cur = agent.model.current?.()
+        if (cur?.reasoningEffort !== sel.reasoningEffort) {
+          await agent.model.select({
+            ...(cur?.provider && cur?.model ? { provider: cur.provider, model: cur.model } : sel),
+            reasoningEffort: sel.reasoningEffort,
+          })
+        }
+      } catch (err) {
+        logWake(ws, `model_select_failed wake=${wakeId} ${wakeErrorDetail(err)}`)
+      }
+    }
+
     if (!reused) {
       const reqSessionId = `session-wake-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
       pendingWakeClasses.set(reqSessionId, wakeActivityClass)
@@ -1323,7 +1337,9 @@ export function apply(ctx) {
       try {
         if (typeof agent.model?.select === 'function') {
           const cur = agent.model.current?.()
-          if (!cur?.provider || !cur?.model) {
+          const needsModel = !cur?.provider || !cur?.model
+          const needsEffort = Boolean(sel.reasoningEffort) && cur?.reasoningEffort !== sel.reasoningEffort
+          if (needsModel || needsEffort) {
             await agent.model.select(sel)
           }
         }
@@ -1352,6 +1368,7 @@ export function apply(ctx) {
       ended: false,
       yieldRequest: null,
       lastContextTokens: wakeSessionTokens.get(sid) || 0,
+      modelSelection: sel,
     }
     activeWakes.set(sid, wake)
     try {
@@ -1434,6 +1451,16 @@ export function apply(ctx) {
     }
     wake.phase = 'settling'
     const client = getSidecar(wake.ws)
+    const curSel = agent?.model?.current?.()
+    const inheritedModelSelection = (curSel?.provider && curSel?.model)
+      ? {
+          provider: curSel.provider,
+          model: curSel.model,
+          ...(curSel.reasoningEffort
+            ? { reasoningEffort: curSel.reasoningEffort }
+            : (wake.modelSelection?.reasoningEffort ? { reasoningEffort: wake.modelSelection.reasoningEffort } : {})),
+        }
+      : (wake.modelSelection || null)
 
     // Router sessions are ephemeral: clean transition without handoff or recent_activity.
     if (reason === 'yield_activity') {
@@ -1462,6 +1489,7 @@ export function apply(ctx) {
           deadlineMs: wake.deadlineMs,
           hop: wake.hop + 1,
           maxHops: wake.maxHops,
+          modelSelection: inheritedModelSelection,
         })
       } catch (err) {
         logWake(wake.ws, `yield_to_activity_failed wake=${wake.wakeId} sid=${wake.sid} target=${yieldReq.activityId} ${failureText(err)}`)
@@ -1548,6 +1576,7 @@ export function apply(ctx) {
         deadlineMs: wake.deadlineMs,
         hop: wake.hop + 1,
         maxHops: wake.maxHops,
+        modelSelection: inheritedModelSelection,
       })
       return
     }
@@ -1565,6 +1594,7 @@ export function apply(ctx) {
         hop: wake.hop,
         maxHops: wake.maxHops,
         inlineHandoff,
+        modelSelection: inheritedModelSelection,
         forceNewSession: true,
       })
     }
@@ -1654,13 +1684,17 @@ export function apply(ctx) {
           for (const item of due) {
             const scheduleId = item?.id
             try {
+              const itemEffort = typeof item?.reasoning_effort === 'string' && item.reasoning_effort.trim()
+                ? item.reasoning_effort.trim()
+                : undefined
+              const itemSel = itemEffort ? { ...sel, reasoningEffort: itemEffort } : sel
               const started = await startAutonomousWakeSession({
                 ws,
                 targetActivityId: item?.target_activity_id || null,
                 mode: item?.target_activity_id ? 'activity' : 'router',
                 note: item?.note || '',
                 maxRounds: item?.max_rounds || WAKE_DEFAULT_MAX_ROUNDS,
-                modelSelection: sel,
+                modelSelection: itemSel,
                 forceNewSession: Boolean(item?.force_new_session),
               })
               if (scheduleId) {
@@ -1964,7 +1998,18 @@ export function apply(ctx) {
       note: { type: 'string', maxLength: 400, description: 'Short note injected into the wake context.' },
       max_rounds: { type: 'integer', minimum: 1, maximum: 10, description: 'Optional max continuation rounds for this wake (default 5).' },
       force_new_session: { type: 'boolean', description: 'Optional; if true, always start a fresh session instead of reusing the bound Activity session (useful for testing handoff recovery).' },
+      reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional reasoning effort override for wakes triggered by this schedule. Omit or pass null to inherit.' },
     }, ['kind']],
+    ['pa_schedule_update', 'schedule_update', 'Update fields on an existing Continuum schedule (cannot change completed or expired schedules). Omit fields to leave them unchanged; pass null to clear optional fields.', {
+      schedule_id: { type: 'string' },
+      when: { type: 'string', description: 'Optional updated ISO-8601 timestamp, relative offset (+30m, +2h, +1d), or 5-field cron expression.' },
+      interval_minutes: { type: 'integer', minimum: 1, description: 'Optional updated recurring interval (mutually exclusive with when).' },
+      target_activity_id: { type: 'string', description: 'Optional updated target Activity ID (pass null to make it an open router wake).' },
+      note: { type: 'string', maxLength: 400, description: 'Optional updated wake note.' },
+      max_rounds: { type: 'integer', minimum: 1, maximum: 10, description: 'Optional updated max continuation rounds (pass null to reset to default).' },
+      force_new_session: { type: 'boolean', description: 'Optional updated force_new_session flag.' },
+      reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional updated reasoning effort override (pass null to clear and inherit).' },
+    }, ['schedule_id']],
     ['pa_schedule_list', 'schedule_list', 'List Continuum autonomous schedules.', {
       status: { type: 'string', enum: ['active', 'paused', 'completed', 'expired', 'failed'] },
     }, []],
