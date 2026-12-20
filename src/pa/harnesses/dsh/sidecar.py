@@ -822,6 +822,7 @@ class SidecarServer:
             target_activity_id=params.get("target_activity_id"),
             note=str(params.get("note", "")),
             max_rounds=params.get("max_rounds"),
+            max_duration_minutes=params.get("max_duration_minutes"),
             force_new_session=bool(params.get("force_new_session", False)),
             reasoning_effort=params.get("reasoning_effort"),
             tz=profile.tz,
@@ -837,6 +838,7 @@ class SidecarServer:
             "target_activity_id",
             "note",
             "max_rounds",
+            "max_duration_minutes",
             "force_new_session",
             "reasoning_effort",
         ):

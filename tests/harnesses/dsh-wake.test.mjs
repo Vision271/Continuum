@@ -602,3 +602,35 @@ test('schedule reasoning_effort applies on wake and is inherited across router -
   const roam = fx.createdWakeAgents[1]
   assert.equal(roam.model.current().reasoningEffort, 'low')
 })
+
+test('schedule max_rounds (up to 20) and max_duration_minutes (up to 120) apply on wake', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fx = fixture(t)
+  const fg = await fx.createForeground('session-fg-budget')
+
+  const createdRaw = await fx.tools.get('pa_schedule_create').execute({
+    kind: 'once',
+    when: '+1s',
+    note: 'long run',
+    max_rounds: 20,
+    max_duration_minutes: 90,
+  }, { agent: fg })
+  const created = JSON.parse(createdRaw.json).schedule
+  assert.equal(created.max_rounds, 20)
+  assert.equal(created.max_duration_minutes, 90)
+
+  const updatedRaw = await fx.tools.get('pa_schedule_update').execute({
+    schedule_id: created.id,
+    max_duration_minutes: 120,
+  }, { agent: fg })
+  const updated = JSON.parse(updatedRaw.json).schedule
+  assert.equal(updated.max_rounds, 20)
+  assert.equal(updated.max_duration_minutes, 120)
+
+  await sleep(1100)
+  t.mock.timers.tick(30000)
+  await waitFor(() => fx.createdWakeAgents.length >= 1 && fx.followups.length >= 1)
+
+  const header = fx.followups[0].msg.content[0].text
+  assert.match(header, /round="1\/20"/)
+})

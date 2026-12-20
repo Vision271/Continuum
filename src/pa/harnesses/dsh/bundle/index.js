@@ -1071,7 +1071,10 @@ export function apply(ctx) {
   // DSH 0.3.0-rc.1 removed tools.view(); restrict({ deny }) accepts exact tool names directly
   // and works even before the denied tool is registered in a parent scope.
   const WAKE_DEFAULT_MAX_ROUNDS = 5
-  const WAKE_DEFAULT_MAX_DURATION_MS = 15 * 60 * 1000
+  const WAKE_MAX_ALLOWED_ROUNDS = 20
+  const WAKE_DEFAULT_MAX_DURATION_MINUTES = 15
+  const WAKE_MAX_ALLOWED_DURATION_MINUTES = 120
+  const WAKE_DEFAULT_MAX_DURATION_MS = WAKE_DEFAULT_MAX_DURATION_MINUTES * 60 * 1000
   const WAKE_MAX_EMPTY_ROUNDS = 2
   const WAKE_MAX_HOPS = 3
   const WAKE_POLL_INTERVAL_MS = 30 * 1000
@@ -1358,7 +1361,7 @@ export function apply(ctx) {
       mode: entryMode,
       note: cleanNote,
       round,
-      maxRounds: Math.max(1, Math.min(10, Number(maxRounds) || WAKE_DEFAULT_MAX_ROUNDS)),
+      maxRounds: Math.max(1, Math.min(WAKE_MAX_ALLOWED_ROUNDS, Number(maxRounds) || WAKE_DEFAULT_MAX_ROUNDS)),
       deadlineMs,
       hop,
       maxHops,
@@ -1688,12 +1691,16 @@ export function apply(ctx) {
                 ? item.reasoning_effort.trim()
                 : undefined
               const itemSel = itemEffort ? { ...sel, reasoningEffort: itemEffort } : sel
+              const itemDurationMinutes = Number.isInteger(item?.max_duration_minutes) && item.max_duration_minutes >= 1
+                ? Math.min(WAKE_MAX_ALLOWED_DURATION_MINUTES, item.max_duration_minutes)
+                : WAKE_DEFAULT_MAX_DURATION_MINUTES
               const started = await startAutonomousWakeSession({
                 ws,
                 targetActivityId: item?.target_activity_id || null,
                 mode: item?.target_activity_id ? 'activity' : 'router',
                 note: item?.note || '',
                 maxRounds: item?.max_rounds || WAKE_DEFAULT_MAX_ROUNDS,
+                deadlineMs: Date.now() + itemDurationMinutes * 60 * 1000,
                 modelSelection: itemSel,
                 forceNewSession: Boolean(item?.force_new_session),
               })
@@ -1996,7 +2003,8 @@ export function apply(ctx) {
       interval_minutes: { type: 'integer', minimum: 1, description: 'Recurring interval only, instead of when. Omit or pass null for cron or once.' },
       target_activity_id: { type: 'string', description: 'Optional Activity ID for a directed wake; omit to wake into a fresh router session.' },
       note: { type: 'string', maxLength: 400, description: 'Short note injected into the wake context.' },
-      max_rounds: { type: 'integer', minimum: 1, maximum: 10, description: 'Optional max continuation rounds for this wake (default 5).' },
+      max_rounds: { type: 'integer', minimum: 1, maximum: 20, description: 'Optional max continuation rounds for this wake (default 5, max 20).' },
+      max_duration_minutes: { type: 'integer', minimum: 1, maximum: 120, description: 'Optional max wall-clock duration in minutes for this wake (default 15, max 120).' },
       force_new_session: { type: 'boolean', description: 'Optional; if true, always start a fresh session instead of reusing the bound Activity session (useful for testing handoff recovery).' },
       reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional reasoning effort override for wakes triggered by this schedule. Omit or pass null to inherit.' },
     }, ['kind']],
@@ -2006,7 +2014,8 @@ export function apply(ctx) {
       interval_minutes: { type: 'integer', minimum: 1, description: 'Optional updated recurring interval (mutually exclusive with when).' },
       target_activity_id: { type: 'string', description: 'Optional updated target Activity ID (pass null to make it an open router wake).' },
       note: { type: 'string', maxLength: 400, description: 'Optional updated wake note.' },
-      max_rounds: { type: 'integer', minimum: 1, maximum: 10, description: 'Optional updated max continuation rounds (pass null to reset to default).' },
+      max_rounds: { type: 'integer', minimum: 1, maximum: 20, description: 'Optional updated max continuation rounds (default 5, max 20; pass null to reset).' },
+      max_duration_minutes: { type: 'integer', minimum: 1, maximum: 120, description: 'Optional updated max wall-clock duration in minutes (default 15, max 120; pass null to reset).' },
       force_new_session: { type: 'boolean', description: 'Optional updated force_new_session flag.' },
       reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional updated reasoning effort override (pass null to clear and inherit).' },
     }, ['schedule_id']],

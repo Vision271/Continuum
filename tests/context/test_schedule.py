@@ -120,6 +120,26 @@ class ScheduleAndRecentActivityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot update completed schedule"):
             self.schedules.update(entry.id, reasoning_effort="max", now=t0 + timedelta(minutes=81))
 
+    def test_max_rounds_and_max_duration_minutes_caps_and_clear(self) -> None:
+        t0 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+        entry = self.schedules.create("once", when="+30m", max_rounds=25, max_duration_minutes=180, now=t0)
+        self.assertEqual(entry.max_rounds, 20)
+        self.assertEqual(entry.max_duration_minutes, 120)
+
+        updated = self.schedules.update(entry.id, max_rounds=15, max_duration_minutes=45, now=t0 + timedelta(minutes=1))
+        self.assertEqual(updated.max_rounds, 15)
+        self.assertEqual(updated.max_duration_minutes, 45)
+        self.assertEqual(updated.next_run_at, entry.next_run_at)
+
+        cleared = self.schedules.update(entry.id, max_rounds=None, max_duration_minutes=None, now=t0 + timedelta(minutes=2))
+        self.assertIsNone(cleared.max_rounds)
+        self.assertIsNone(cleared.max_duration_minutes)
+
+        with self.assertRaisesRegex(ValueError, "max_duration_minutes must be a positive integer"):
+            self.schedules.create("once", when="+30m", max_duration_minutes=0, now=t0)
+        with self.assertRaisesRegex(ValueError, "max_duration_minutes must be a positive integer"):
+            self.schedules.create("once", when="+30m", max_duration_minutes=True, now=t0)  # type: ignore[arg-type]
+
     def test_handoff_brief_and_recent_activity_per_id_budget(self) -> None:
         body, title, brief = handoff.parse_handoff_json(
             '{"title":"聊调度","brief":"刚定完自主唤醒方案","summary":"详细交接内容"}'

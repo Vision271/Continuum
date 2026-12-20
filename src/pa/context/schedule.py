@@ -21,7 +21,9 @@ SCHEDULE_STATUSES = ("active", "paused", "completed", "expired", "failed")
 REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _UNSET: Any = object()
 DEFAULT_MAX_ROUNDS = 5
-MAX_ALLOWED_ROUNDS = 10
+MAX_ALLOWED_ROUNDS = 20
+DEFAULT_MAX_DURATION_MINUTES = 15
+MAX_ALLOWED_DURATION_MINUTES = 120
 DEFAULT_MAX_RETRIES = 3
 _RETRY_BACKOFF_MINUTES = (1, 5, 15)
 _MAX_ERROR_CHARS = 300
@@ -202,6 +204,7 @@ class ScheduleEntry:
     target_activity_id: str | None = None
     note: str = ""
     max_rounds: int | None = None
+    max_duration_minutes: int | None = None
     force_new_session: bool = False
     reasoning_effort: str | None = None
     next_run_at: str | None = None
@@ -231,6 +234,10 @@ class ScheduleEntry:
         target = validate_activity_id(str(raw_target)) if isinstance(raw_target, str) and raw_target.strip() else None
         raw_rounds = data.get("max_rounds")
         max_rounds = raw_rounds if type(raw_rounds) is int and 1 <= raw_rounds <= MAX_ALLOWED_ROUNDS else None
+        raw_duration = data.get("max_duration_minutes")
+        max_duration_minutes = (
+            raw_duration if type(raw_duration) is int and 1 <= raw_duration <= MAX_ALLOWED_DURATION_MINUTES else None
+        )
         return cls(
             id=sid,
             kind=kind,
@@ -240,6 +247,7 @@ class ScheduleEntry:
             target_activity_id=target,
             note=_clean_note(data.get("note", "")),
             max_rounds=max_rounds,
+            max_duration_minutes=max_duration_minutes,
             force_new_session=bool(data.get("force_new_session", False)),
             reasoning_effort=_normalize_reasoning_effort(data.get("reasoning_effort"), strict=False),
             next_run_at=data.get("next_run_at") if isinstance(data.get("next_run_at"), str) else None,
@@ -298,6 +306,7 @@ class ScheduleStore:
         target_activity_id: str | None = None,
         note: str = "",
         max_rounds: int | None = None,
+        max_duration_minutes: int | None = None,
         force_new_session: bool = False,
         reasoning_effort: str | None = None,
         now: datetime | None = None,
@@ -314,6 +323,11 @@ class ScheduleStore:
             if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
                 raise ValueError("max_rounds must be a positive integer")
             clamped_rounds = min(max_rounds, MAX_ALLOWED_ROUNDS)
+        clamped_duration: int | None = None
+        if max_duration_minutes is not None:
+            if isinstance(max_duration_minutes, bool) or not isinstance(max_duration_minutes, int) or max_duration_minutes < 1:
+                raise ValueError("max_duration_minutes must be a positive integer")
+            clamped_duration = min(max_duration_minutes, MAX_ALLOWED_DURATION_MINUTES)
         when_stored = when.strip() or None if isinstance(when, str) else None
         next_at = compute_next_run(
             kind,
@@ -332,6 +346,7 @@ class ScheduleStore:
             target_activity_id=target,
             note=_clean_note(note),
             max_rounds=clamped_rounds,
+            max_duration_minutes=clamped_duration,
             force_new_session=bool(force_new_session),
             reasoning_effort=effort,
             next_run_at=next_at.isoformat(),
@@ -377,6 +392,7 @@ class ScheduleStore:
         target_activity_id: str | None = _UNSET,
         note: str = _UNSET,
         max_rounds: int | None = _UNSET,
+        max_duration_minutes: int | None = _UNSET,
         force_new_session: bool = _UNSET,
         reasoning_effort: str | None = _UNSET,
         now: datetime | None = None,
@@ -394,6 +410,13 @@ class ScheduleStore:
                 raise ValueError("max_rounds must be a positive integer")
             else:
                 rounds_val = min(max_rounds, MAX_ALLOWED_ROUNDS)
+        if max_duration_minutes is not _UNSET:
+            if max_duration_minutes is None:
+                duration_val = None
+            elif isinstance(max_duration_minutes, bool) or not isinstance(max_duration_minutes, int) or max_duration_minutes < 1:
+                raise ValueError("max_duration_minutes must be a positive integer")
+            else:
+                duration_val = min(max_duration_minutes, MAX_ALLOWED_DURATION_MINUTES)
         if reasoning_effort is not _UNSET:
             effort_val = _normalize_reasoning_effort(reasoning_effort, strict=True)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -423,6 +446,8 @@ class ScheduleStore:
                     fields["note"] = _clean_note(note)
                 if max_rounds is not _UNSET:
                     fields["max_rounds"] = rounds_val
+                if max_duration_minutes is not _UNSET:
+                    fields["max_duration_minutes"] = duration_val
                 if force_new_session is not _UNSET:
                     fields["force_new_session"] = bool(force_new_session)
                 if reasoning_effort is not _UNSET:
