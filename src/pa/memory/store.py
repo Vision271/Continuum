@@ -233,7 +233,7 @@ def _vector_queries(query: str) -> list[str]:
 class MemoryStore:
     """Use one memory directory (the directory containing namespaces and _state)."""
 
-    def __init__(self, root: WorkspaceLayout | str | Path, *, min_score: float = 0.35, min_cosine: float = 0.62,
+    def __init__(self, root: WorkspaceLayout | str | Path, *, min_score: float = 0.35, min_cosine: float = 0.58,
                  embedders: Sequence[Embedder] = (), reranker: Reranker | None = None,
                  embedding_deadline: float = 1.5, rerank_deadline: float = 0.8, embedding_batch: int = 16,
                  rerank_top_n: int = 8, tz: tzinfo | None = None):

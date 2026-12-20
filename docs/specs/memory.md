@@ -72,7 +72,7 @@
 1. **统一资格过滤（`eligibility()`）**：词面与向量两路强制共享同一 SQL `WHERE` 过滤条件（`namespace`、`status` 默认排除 `superseded`、`side` 默认 `"all"` 可选限定 `person`/`self`/`knowledge`、`occurred_at` 起止日期闭区间），杜绝过滤条件不一致导致已替代或跨期记忆泄漏。
 2. **双路粗排与闸门**（推荐以本地 Embedding 语义检索为主路径，FTS5 负责精确专名补漏与无向量服务时的离线保底）：
    - **词面通道**：基于 FTS5 BM25 检索，结合 SQLite 文档频次计算平滑 IDF 加权覆盖率（库内缺失词按已出现词中位权重计入并封顶，长查询附加绝对匹配权重下限）并过滤低于 `min_score` 门槛的弱命中，最多保留 15 条。
-   - **向量通道（推荐）**：通过 `EmbeddingRoute` 封装每个 `Embedder`，查询与缺失分块在**不持有 SQLite 写锁**的前提下并行/限时请求向量端点（`DeadlineRunner` 控制 `embedding_deadline`）。长 query（`> 120` 字符）按句/换行切段与全文同批嵌入并取 max cosine，过滤低于 `min_cosine`（默认 `0.62`）的命中，最多保留 15 条。
+   - **向量通道（推荐）**：通过 `EmbeddingRoute` 封装每个 `Embedder`，查询与缺失分块在**不持有 SQLite 写锁**的前提下并行/限时请求向量端点（`DeadlineRunner` 控制 `embedding_deadline`）。长 query（`> 120` 字符）按句/换行切段与全文同批嵌入并取 max cosine，过滤低于 `min_cosine`（默认 `0.58`）的命中，最多保留 15 条。
      - **熔断器**：某一路 Embedder 连续失败 3 次后，在该 `MemoryStore` 实例内冷却 5 分钟，自动切换备用路或回落纯 FTS5。
      - **向量计算**：存储为归一化 Float32 BLOB；大库延迟加载 `numpy` 做矩阵点积，无 `numpy` 或小库走纯标准库循环。
 3. **加权 RRF 融合与可选重排**：

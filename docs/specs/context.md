@@ -108,7 +108,7 @@
    - **查询信息量门槛**：清洗后若不含 ASCII 专名，则有效词（长度 ≥ 2 的词元）少于 2 个、或恰好 2 个但整句短于 6 字符时直接返回 `""`（`在吗`→`在`、`继续讲`→`继续`、`你查一下`→`查一/一下` 这类短句会让词法覆盖率饱和到 1.0，`min_score` 无法过滤）；
    - 若 `memory_enabled` 或 `recall_enabled` 为假、或命名空间目录不存在，直接返回 `""`。
 2. **检索候选取样**：
-   - 使用 `profile.recall.min_score`（默认 `0.65`）与 `profile.recall.min_cosine`（默认 `0.62`）的较高门槛（高于 MCP 手动搜索的 `0.35` / `0.55`，减少噪声打扰）向 `MemoryStore.retrieve()` 取回最多 `12` 条候选（`最近去重 8 + 最大注入 4`）。
+   - 使用 `profile.recall.min_score`（默认 `0.50`）与 `profile.recall.min_cosine`（默认 `0.58`）的较高门槛（高于 MCP 手动搜索的 `0.35` / `0.55`，减少噪声打扰）向 `MemoryStore.retrieve()` 取回最多 `12` 条候选（`最近去重 8 + 最大注入 4`）。
 3. **会话去重状态库（`pa/runtime/recall-state.sqlite`）**：
    - 校验 `-journal`/`-wal`/`-shm` 伴生文件未重定向；启用 `PRAGMA secure_delete = ON`，事务以 `BEGIN IMMEDIATE` 加锁（超时 80ms）。
    - 表结构：`sessions(namespace TEXT, session TEXT, step INTEGER NOT NULL, ids TEXT NOT NULL, PRIMARY KEY (namespace, session))`。

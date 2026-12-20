@@ -36,8 +36,8 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "min_score": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.65},
-        "min_cosine": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.62},
+        "min_score": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.50},
+        "min_cosine": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.58},
         "rerank_top_n": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8}
       }
     },

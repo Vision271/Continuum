@@ -124,8 +124,8 @@ class RetrievalConfig:
 
 @dataclass(frozen=True)
 class RecallConfig:
-    min_score: float = 0.65
-    min_cosine: float = 0.62
+    min_score: float = 0.50
+    min_cosine: float = 0.58
     rerank_top_n: int = 8
 
     def __post_init__(self) -> None:
