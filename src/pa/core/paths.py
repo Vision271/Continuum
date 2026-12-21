@@ -118,6 +118,11 @@ class WorkspaceLayout:
         return contained(root, root / "schedules.json")
 
     @property
+    def runs_path(self) -> Path:
+        root = self.runtime_dir
+        return contained(root, root / "runs.jsonl")
+
+    @property
     def pending_sessions_path(self) -> Path:
         root = self.runtime_dir
         return contained(root, root / "pending-sessions.json")

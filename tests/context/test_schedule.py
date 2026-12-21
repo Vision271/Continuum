@@ -87,11 +87,32 @@ class ScheduleAndRecentActivityTests(unittest.TestCase):
         self.assertEqual(resumed.status, "expired")
         self.assertIsNone(resumed.next_run_at)
 
-    def test_cancel_removes_schedule(self) -> None:
-        entry = self.schedules.create("once", when="+5m")
+    def test_cancel_marks_schedule_cancelled_and_preserves_history(self) -> None:
+        entry = self.schedules.create("once", when="+5m", target_activity_id="auto-read")
         self.assertTrue(self.schedules.cancel(entry.id))
-        self.assertFalse(self.schedules.cancel(entry.id))
-        self.assertIsNone(self.schedules.get(entry.id))
+        cancelled = self.schedules.get(entry.id)
+        assert cancelled is not None
+        self.assertEqual(cancelled.status, "cancelled")
+        self.assertIsNone(cancelled.next_run_at)
+        # Default list hides cancelled / completed / expired / failed.
+        self.assertEqual(self.schedules.list(), [])
+        self.assertEqual([s.id for s in self.schedules.list(include_inactive=True)], [entry.id])
+        self.assertEqual([s.id for s in self.schedules.list(status="cancelled")], [entry.id])
+
+    def test_list_filters_by_activity_and_schedule_id(self) -> None:
+        t0 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+        s1 = self.schedules.create("once", when="+10m", target_activity_id="auto-read", now=t0)
+        s2 = self.schedules.create("once", when="+20m", target_activity_id="auto-write", now=t0)
+        self.schedules.pause(s2.id, now=t0 + timedelta(minutes=1))
+        s3 = self.schedules.create("once", when="+5m", target_activity_id="auto-read", now=t0)
+        self.schedules.claim_due(now=t0 + timedelta(minutes=6))  # s3 -> completed
+
+        # Default returns active + paused only (s1, s2), excluding completed (s3).
+        self.assertEqual({s.id for s in self.schedules.list()}, {s1.id, s2.id})
+        self.assertEqual([s.id for s in self.schedules.list(activity_id="auto-read")], [s1.id])
+        self.assertEqual({s.id for s in self.schedules.list(activity_id="auto-read", include_inactive=True)}, {s1.id, s3.id})
+        self.assertEqual([s.id for s in self.schedules.list(schedule_id=s3.id, include_inactive=True)], [s3.id])
+        self.assertEqual(self.schedules.list(schedule_id=s3.id), [])
 
     def test_reasoning_effort_create_update_and_clear(self) -> None:
         t0 = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)

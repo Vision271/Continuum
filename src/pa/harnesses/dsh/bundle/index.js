@@ -1081,8 +1081,29 @@ export function apply(ctx) {
   const WAKE_ROLLOVER_TOKENS = Number(process.env.PA_WAKE_ROLLOVER_TOKENS || 200000)
   const WAKE_NOTE_MAX_CHARS = 2000
   const activeWakes = new Map() // sessionId -> wake state
+  const activityLocks = new Map() // activityId -> { runId, wakeId, sid, ws, phase }
+  const pendingDrainActivities = new Map() // activityId -> ws
+  const recoveredWorkspaces = new Set()
   const pendingWakeClasses = new Map() // reqSessionId -> activityClass during createWakeAgent
   const wakeSessionTokens = new Map() // sessionId -> last known context tokens
+
+  async function reportRunUpdate(ws, runId, patch) {
+    if (!ws || !runId) return
+    try {
+      await getSidecar(ws).call('run_update', { run_id: runId, ...patch }, 5000)
+    } catch (err) {
+      logWake(ws, `run_update_failed run=${runId} ${wakeErrorDetail(err)}`)
+    }
+  }
+
+  function releaseActivityLock(ws, activityId, expectedRunId = null) {
+    if (!activityId) return
+    const cur = activityLocks.get(activityId)
+    if (!cur) return
+    if (expectedRunId && cur.runId && cur.runId !== expectedRunId) return
+    activityLocks.delete(activityId)
+    if (ws) void drainQueuedRun(ws, activityId)
+  }
 
   function wakeErrorDetail(err) {
     const info = failureText(err)
@@ -1255,6 +1276,9 @@ export function apply(ctx) {
     inlineHandoff = '',
     modelSelection = null,
     forceNewSession = false,
+    runId = null,
+    scheduleId = null,
+    scheduleKind = null,
   }) {
     if (!isPaWorkspace(ws) || wakeLifetime.signal.aborted) return null
     const sel = resolveWakeModelSelection(ws, modelSelection)
@@ -1357,7 +1381,11 @@ export function apply(ctx) {
       ws,
       sid,
       wakeId,
+      runId,
+      scheduleId,
+      scheduleKind,
       activityId: entryMode === 'activity' ? targetActivityId : null,
+      initialActivityId: entryMode === 'activity' ? targetActivityId : null,
       mode: entryMode,
       note: cleanNote,
       round,
@@ -1374,6 +1402,15 @@ export function apply(ctx) {
       modelSelection: sel,
     }
     activeWakes.set(sid, wake)
+    if (wake.activityId) {
+      activityLocks.set(wake.activityId, {
+        runId: wake.runId,
+        wakeId: wake.wakeId,
+        sid,
+        ws,
+        phase: 'starting',
+      })
+    }
     try {
       const blocks = []
       if (!reused) {
@@ -1434,10 +1471,19 @@ export function apply(ctx) {
       }
       blocks.unshift(header)
       wake.phase = 'running'
+      if (wake.activityId && activityLocks.get(wake.activityId)?.wakeId === wake.wakeId) {
+        activityLocks.get(wake.activityId).phase = 'running'
+      }
       await agent.followup(createUserMessage({
         content: [{ type: 'text', text: blocks.join('\n\n') }],
         source: { kind: 'pa-wake', wakeId, round: wake.round },
       }))
+      void reportRunUpdate(ws, wake.runId, {
+        session_id: sid,
+        activity_id: wake.activityId || null,
+        rounds_used: wake.round,
+        hops: wake.hop,
+      })
       logWake(ws, `started wake=${wakeId} sid=${sid} via=${via} model=${sel.provider}/${sel.model} mode=${entryMode} activity=${wake.activityId || 'none'} round=${wake.round}/${wake.maxRounds} hop=${hop}`)
       return { agent, session, wake }
     } catch (err) {
@@ -1472,21 +1518,58 @@ export function apply(ctx) {
       activeWakes.delete(wake.sid)
       if (!yieldReq?.activityId) {
         logWake(wake.ws, `yield_activity_missing_id wake=${wake.wakeId} sid=${wake.sid}`)
+        void reportRunUpdate(wake.ws, wake.runId, {
+          status: 'failed',
+          stop_reason: 'start_failed',
+          rounds_used: wake.round,
+          hops: wake.hop,
+          error: 'yield_activity missing target activity_id',
+        })
         return
       }
       if (wake.hop >= wake.maxHops) {
         logWake(wake.ws, `hop_limit wake=${wake.wakeId} sid=${wake.sid} hop=${wake.hop}`)
+        void reportRunUpdate(wake.ws, wake.runId, {
+          status: 'timed_out',
+          stop_reason: 'hop_limit',
+          rounds_used: wake.round,
+          hops: wake.hop,
+        })
         return
       }
       const isRoam = yieldReq.activityId === 'roam'
+      if (!isRoam) {
+        const existingLock = activityLocks.get(yieldReq.activityId)
+        if (existingLock && existingLock.wakeId !== wake.wakeId) {
+          logWake(wake.ws, `yield_activity_busy wake=${wake.wakeId} sid=${wake.sid} target=${yieldReq.activityId}`)
+          void reportRunUpdate(wake.ws, wake.runId, {
+            status: 'failed',
+            stop_reason: 'activity_busy',
+            rounds_used: wake.round,
+            hops: wake.hop,
+            error: `activity ${yieldReq.activityId} is busy`,
+          })
+          return
+        }
+        activityLocks.set(yieldReq.activityId, {
+          runId: wake.runId,
+          wakeId: wake.wakeId,
+          sid: '',
+          ws: wake.ws,
+          phase: 'starting',
+        })
+      }
       logWake(wake.ws, `yield_to_activity wake=${wake.wakeId} sid=${wake.sid} target=${isRoam ? 'roam' : yieldReq.activityId} hop=${wake.hop + 1}`)
       try {
-        await startAutonomousWakeSession({
+        const next = await startAutonomousWakeSession({
           ws: wake.ws,
           targetActivityId: isRoam ? null : yieldReq.activityId,
           mode: isRoam ? 'roam' : 'activity',
           note: yieldReq.note || wake.note,
           wakeId: wake.wakeId,
+          runId: wake.runId,
+          scheduleId: wake.scheduleId,
+          scheduleKind: wake.scheduleKind,
           round: Math.min(wake.round + 1, wake.maxRounds),
           maxRounds: wake.maxRounds,
           deadlineMs: wake.deadlineMs,
@@ -1494,8 +1577,27 @@ export function apply(ctx) {
           maxHops: wake.maxHops,
           modelSelection: inheritedModelSelection,
         })
+        if (!next) {
+          if (!isRoam) releaseActivityLock(wake.ws, yieldReq.activityId, wake.runId)
+          void reportRunUpdate(wake.ws, wake.runId, {
+            status: 'failed',
+            stop_reason: 'start_failed',
+            rounds_used: wake.round,
+            hops: wake.hop,
+            error: 'yield_to_activity returned null',
+          })
+        }
       } catch (err) {
-        logWake(wake.ws, `yield_to_activity_failed wake=${wake.wakeId} sid=${wake.sid} target=${yieldReq.activityId} ${failureText(err)}`)
+        if (!isRoam) releaseActivityLock(wake.ws, yieldReq.activityId, wake.runId)
+        const detail = failureText(err)
+        logWake(wake.ws, `yield_to_activity_failed wake=${wake.wakeId} sid=${wake.sid} target=${yieldReq.activityId} ${detail}`)
+        void reportRunUpdate(wake.ws, wake.runId, {
+          status: 'failed',
+          stop_reason: 'start_failed',
+          rounds_used: wake.round,
+          hops: wake.hop,
+          error: detail,
+        })
       }
       return
     }
@@ -1564,8 +1666,16 @@ export function apply(ctx) {
     logWake(wake.ws, `finalized reason=${reason} wake=${wake.wakeId} sid=${wake.sid} round=${wake.round}/${wake.maxRounds} activity=${wake.activityId || 'none'} ended_act=${activityEnded ? 'yes' : 'no'} handoff=${handoffSucceeded ? 'ok' : (shouldConsolidate ? 'skipped_or_failed' : 'none')}`)
 
     if (reason === 'yield_router') {
+      releaseActivityLock(wake.ws, wake.activityId, wake.runId)
       if (wake.hop >= wake.maxHops) {
         logWake(wake.ws, `hop_limit wake=${wake.wakeId} sid=${wake.sid} hop=${wake.hop}`)
+        void reportRunUpdate(wake.ws, wake.runId, {
+          status: 'timed_out',
+          stop_reason: 'hop_limit',
+          rounds_used: wake.round,
+          hops: wake.hop,
+          ...(explicitBrief ? { brief: explicitBrief } : {}),
+        })
         return
       }
       const routerNote = [yieldReq?.note || wake.note, handoffWarning].filter(Boolean).join(' ')
@@ -1574,6 +1684,9 @@ export function apply(ctx) {
         mode: 'router',
         note: routerNote,
         wakeId: wake.wakeId,
+        runId: wake.runId,
+        scheduleId: wake.scheduleId,
+        scheduleKind: wake.scheduleKind,
         round: Math.min(wake.round + 1, wake.maxRounds),
         maxRounds: wake.maxRounds,
         deadlineMs: wake.deadlineMs,
@@ -1585,22 +1698,76 @@ export function apply(ctx) {
     }
 
     if (reason === 'rollover') {
-      await startAutonomousWakeSession({
-        ws: wake.ws,
-        targetActivityId: wake.activityId,
-        mode: wake.activityId ? 'activity' : wake.mode,
-        note: wake.note,
-        wakeId: wake.wakeId,
-        round: wake.round + 1,
-        maxRounds: wake.maxRounds,
-        deadlineMs: wake.deadlineMs,
-        hop: wake.hop,
-        maxHops: wake.maxHops,
-        inlineHandoff,
-        modelSelection: inheritedModelSelection,
-        forceNewSession: true,
-      })
+      // Keep activityLocks held across rollover so queued Runs cannot jump in mid-transition.
+      if (wake.activityId) {
+        activityLocks.set(wake.activityId, {
+          runId: wake.runId,
+          wakeId: wake.wakeId,
+          sid: '',
+          ws: wake.ws,
+          phase: 'starting',
+        })
+      }
+      try {
+        const next = await startAutonomousWakeSession({
+          ws: wake.ws,
+          targetActivityId: wake.activityId,
+          mode: wake.activityId ? 'activity' : wake.mode,
+          note: wake.note,
+          wakeId: wake.wakeId,
+          runId: wake.runId,
+          scheduleId: wake.scheduleId,
+          scheduleKind: wake.scheduleKind,
+          round: wake.round + 1,
+          maxRounds: wake.maxRounds,
+          deadlineMs: wake.deadlineMs,
+          hop: wake.hop,
+          maxHops: wake.maxHops,
+          inlineHandoff,
+          modelSelection: inheritedModelSelection,
+          forceNewSession: true,
+        })
+        if (!next) {
+          releaseActivityLock(wake.ws, wake.activityId, wake.runId)
+          void reportRunUpdate(wake.ws, wake.runId, {
+            status: 'failed',
+            stop_reason: 'start_failed',
+            rounds_used: wake.round,
+            hops: wake.hop,
+            error: 'rollover returned null',
+          })
+        }
+      } catch (err) {
+        releaseActivityLock(wake.ws, wake.activityId, wake.runId)
+        void reportRunUpdate(wake.ws, wake.runId, {
+          status: 'failed',
+          stop_reason: 'start_failed',
+          rounds_used: wake.round,
+          hops: wake.hop,
+          error: wakeErrorDetail(err),
+        })
+      }
+      return
     }
+
+    const terminalMap = {
+      yield_end: { status: 'succeeded', stop_reason: 'yield' },
+      max_rounds: { status: 'timed_out', stop_reason: 'max_rounds' },
+      max_duration: { status: 'timed_out', stop_reason: 'max_duration' },
+      empty_circuit_breaker: { status: 'timed_out', stop_reason: 'empty_circuit_breaker' },
+      hop_limit: { status: 'timed_out', stop_reason: 'hop_limit' },
+      continue_failed: { status: 'failed', stop_reason: 'continue_failed' },
+      activity_busy: { status: 'failed', stop_reason: 'activity_busy' },
+    }
+    const terminal = terminalMap[reason] || { status: 'succeeded', stop_reason: 'yield' }
+    await reportRunUpdate(wake.ws, wake.runId, {
+      status: terminal.status,
+      stop_reason: terminal.stop_reason,
+      rounds_used: wake.round,
+      hops: wake.hop,
+      ...(explicitBrief ? { brief: explicitBrief } : {}),
+    })
+    releaseActivityLock(wake.ws, wake.activityId, wake.runId)
   }
 
   async function onWakeTurnEnd(agent, session, wake) {
@@ -1632,13 +1799,18 @@ export function apply(ctx) {
       await finalizeWake(agent, session, wake, 'empty_circuit_breaker')
       return
     }
-    if (wake.round >= wake.maxRounds || Date.now() >= wake.deadlineMs) {
-      await finalizeWake(agent, session, wake, 'budget_exhausted')
+    if (wake.round >= wake.maxRounds) {
+      await finalizeWake(agent, session, wake, 'max_rounds')
+      return
+    }
+    if (Date.now() >= wake.deadlineMs) {
+      await finalizeWake(agent, session, wake, 'max_duration')
       return
     }
 
     wake.round += 1
     wake.roundHadToolCall = false
+    void reportRunUpdate(wake.ws, wake.runId, { rounds_used: wake.round })
     try {
       let tickGuidance = ''
       try {
@@ -1664,6 +1836,186 @@ export function apply(ctx) {
     }
   }
 
+  async function drainQueuedRun(ws, activityId) {
+    if (!ws || !activityId || wakeLifetime.signal.aborted) return
+    if (activityLocks.has(activityId)) return
+    const sel = resolveWakeModelSelection(ws, lastModelByWorkspace.get(ws) || null)
+    if (!sel) {
+      pendingDrainActivities.set(activityId, ws)
+      logWake(ws, `drain_deferred_no_model activity=${activityId}`)
+      return
+    }
+    pendingDrainActivities.delete(activityId)
+    // Reserve atomically before any await.
+    activityLocks.set(activityId, { runId: null, wakeId: '', sid: '', ws, phase: 'starting' })
+    const client = getSidecar(ws)
+    let claimed = null
+    try {
+      const res = await client.call('run_claim_next', { activity_id: activityId }, 5000)
+      claimed = res?.run || null
+    } catch (err) {
+      activityLocks.delete(activityId)
+      logWake(ws, `drain_claim_failed activity=${activityId} ${wakeErrorDetail(err)}`)
+      return
+    }
+    if (!claimed) {
+      activityLocks.delete(activityId)
+      return
+    }
+    const runId = claimed.run_id
+    activityLocks.get(activityId).runId = runId
+    try {
+      const effort = typeof claimed.reasoning_effort === 'string' && claimed.reasoning_effort.trim()
+        ? claimed.reasoning_effort.trim()
+        : undefined
+      const itemSel = effort ? { ...sel, reasoningEffort: effort } : sel
+      const maxRuntimeSec = Number.isInteger(claimed.max_runtime_seconds) && claimed.max_runtime_seconds >= 1
+        ? Math.min(WAKE_MAX_ALLOWED_DURATION_MINUTES * 60, claimed.max_runtime_seconds)
+        : WAKE_DEFAULT_MAX_DURATION_MINUTES * 60
+      const started = await startAutonomousWakeSession({
+        ws,
+        targetActivityId: activityId,
+        mode: 'activity',
+        note: claimed.note || '',
+        maxRounds: claimed.max_rounds || WAKE_DEFAULT_MAX_ROUNDS,
+        deadlineMs: Date.now() + maxRuntimeSec * 1000,
+        modelSelection: itemSel,
+        forceNewSession: Boolean(claimed.force_new_session),
+        runId,
+        scheduleId: claimed.schedule_id || null,
+        scheduleKind: claimed.schedule_kind || null,
+      })
+      if (!started) {
+        await reportRunUpdate(ws, runId, {
+          status: 'failed',
+          stop_reason: 'start_failed',
+          error: 'wake_start_returned_null',
+        })
+        releaseActivityLock(ws, activityId, runId)
+      }
+    } catch (err) {
+      const detail = wakeErrorDetail(err)
+      logWake(ws, `drain_start_failed activity=${activityId} run=${runId} ${detail}`)
+      await reportRunUpdate(ws, runId, {
+        status: 'failed',
+        stop_reason: 'start_failed',
+        error: detail,
+      })
+      releaseActivityLock(ws, activityId, runId)
+    }
+  }
+
+  async function dispatchScheduleItem(ws, client, sel, item) {
+    const scheduleId = item?.id || null
+    const scheduleKind = item?.kind === 'recurring' ? 'recurring' : 'once'
+    const activityId = item?.target_activity_id || null
+    const itemEffort = typeof item?.reasoning_effort === 'string' && item.reasoning_effort.trim()
+      ? item.reasoning_effort.trim()
+      : undefined
+    const itemSel = itemEffort ? { ...sel, reasoningEffort: itemEffort } : sel
+    const itemDurationMinutes = Number.isInteger(item?.max_duration_minutes) && item.max_duration_minutes >= 1
+      ? Math.min(WAKE_MAX_ALLOWED_DURATION_MINUTES, item.max_duration_minutes)
+      : WAKE_DEFAULT_MAX_DURATION_MINUTES
+    const itemMaxRounds = item?.max_rounds || WAKE_DEFAULT_MAX_ROUNDS
+    const maxRuntimeSeconds = itemDurationMinutes * 60
+
+    // Single active session per Activity: enqueue (once) or coalesce (recurring) when busy.
+    if (activityId && activityLocks.has(activityId)) {
+      const enq = await client.call('run_enqueue', {
+        schedule_id: scheduleId,
+        schedule_kind: scheduleKind,
+        activity_id: activityId,
+        max_rounds: itemMaxRounds,
+        max_runtime_seconds: maxRuntimeSeconds,
+        force_new_session: Boolean(item?.force_new_session),
+        reasoning_effort: itemEffort || null,
+        note: item?.note || '',
+      }, 5000)
+      logWake(ws, `schedule_deferred_busy id=${scheduleId || 'unknown'} activity=${activityId} kind=${scheduleKind} run=${enq?.run?.run_id || 'unknown'} coalesced=${enq?.coalesced ? 'yes' : 'no'}`)
+      if (scheduleId) {
+        await client.call('schedule_report_outcome', { schedule_id: scheduleId, ok: true }, 5000)
+      }
+      return
+    }
+
+    // Reserve atomically before any await.
+    if (activityId) {
+      activityLocks.set(activityId, { runId: null, wakeId: '', sid: '', ws, phase: 'starting' })
+    }
+    let runId = null
+    try {
+      const created = await client.call('run_create', {
+        status: 'running',
+        entry_mode: activityId ? 'activity' : 'router',
+        schedule_id: scheduleId,
+        schedule_kind: scheduleKind,
+        activity_id: activityId,
+        max_rounds: itemMaxRounds,
+        max_runtime_seconds: maxRuntimeSeconds,
+        force_new_session: Boolean(item?.force_new_session),
+        reasoning_effort: itemEffort || null,
+        note: item?.note || '',
+      }, 5000)
+      runId = created?.run?.run_id || null
+      if (activityId && activityLocks.get(activityId)) {
+        activityLocks.get(activityId).runId = runId
+      }
+    } catch (err) {
+      logWake(ws, `run_create_failed id=${scheduleId || 'unknown'} ${wakeErrorDetail(err)}`)
+    }
+
+    try {
+      const started = await startAutonomousWakeSession({
+        ws,
+        targetActivityId: activityId,
+        mode: activityId ? 'activity' : 'router',
+        note: item?.note || '',
+        maxRounds: itemMaxRounds,
+        deadlineMs: Date.now() + maxRuntimeSeconds * 1000,
+        modelSelection: itemSel,
+        forceNewSession: Boolean(item?.force_new_session),
+        runId,
+        scheduleId,
+        scheduleKind,
+      })
+      if (!started) {
+        if (runId) {
+          await reportRunUpdate(ws, runId, {
+            status: 'failed',
+            stop_reason: 'start_failed',
+            error: 'wake_start_returned_null',
+          })
+        }
+        if (activityId) releaseActivityLock(ws, activityId, runId)
+      }
+      if (scheduleId) {
+        await client.call('schedule_report_outcome', started
+          ? { schedule_id: scheduleId, ok: true }
+          : { schedule_id: scheduleId, ok: false, error: 'wake_start_returned_null' }, 5000)
+      }
+    } catch (err) {
+      const detail = wakeErrorDetail(err)
+      logWake(ws, `schedule_start_failed id=${scheduleId || 'unknown'} ${detail}`)
+      if (runId) {
+        await reportRunUpdate(ws, runId, {
+          status: 'failed',
+          stop_reason: 'start_failed',
+          error: detail,
+        })
+      }
+      if (activityId) releaseActivityLock(ws, activityId, runId)
+      if (scheduleId) {
+        try {
+          await client.call('schedule_report_outcome', {
+            schedule_id: scheduleId,
+            ok: false,
+            error: detail,
+          }, 5000)
+        } catch { /* best-effort status update */ }
+      }
+    }
+  }
+
   let pollingSchedules = false
   async function pollDueSchedules() {
     if (pollingSchedules || wakeLifetime.signal.aborted) return
@@ -1676,51 +2028,36 @@ export function apply(ctx) {
       }
       for (const ws of seenWs) {
         try {
+          const client = getSidecar(ws)
+          if (!recoveredWorkspaces.has(ws)) {
+            recoveredWorkspaces.add(ws)
+            try {
+              const activeRunIds = [...activeWakes.values()].map(w => w.runId).filter(Boolean)
+              const rec = await client.call('run_recover_stale', { active_run_ids: activeRunIds }, 5000)
+              if (rec?.recovered > 0) {
+                logWake(ws, `run_recovered_stale count=${rec.recovered}`)
+              }
+            } catch (err) {
+              logWake(ws, `run_recover_stale_failed ${wakeErrorDetail(err)}`)
+            }
+          }
           const sel = resolveWakeModelSelection(ws, lastModelByWorkspace.get(ws) || null)
           if (!sel) {
             logWake(ws, 'schedule_poll_deferred_no_model')
             continue
           }
-          const client = getSidecar(ws)
+          for (const [aid, pws] of [...pendingDrainActivities.entries()]) {
+            if (pws === ws && !activityLocks.has(aid)) {
+              void drainQueuedRun(ws, aid)
+            }
+          }
           const res = await client.call('schedule_claim_due', {}, 10000)
           const due = Array.isArray(res?.due) ? res.due : []
           for (const item of due) {
-            const scheduleId = item?.id
             try {
-              const itemEffort = typeof item?.reasoning_effort === 'string' && item.reasoning_effort.trim()
-                ? item.reasoning_effort.trim()
-                : undefined
-              const itemSel = itemEffort ? { ...sel, reasoningEffort: itemEffort } : sel
-              const itemDurationMinutes = Number.isInteger(item?.max_duration_minutes) && item.max_duration_minutes >= 1
-                ? Math.min(WAKE_MAX_ALLOWED_DURATION_MINUTES, item.max_duration_minutes)
-                : WAKE_DEFAULT_MAX_DURATION_MINUTES
-              const started = await startAutonomousWakeSession({
-                ws,
-                targetActivityId: item?.target_activity_id || null,
-                mode: item?.target_activity_id ? 'activity' : 'router',
-                note: item?.note || '',
-                maxRounds: item?.max_rounds || WAKE_DEFAULT_MAX_ROUNDS,
-                deadlineMs: Date.now() + itemDurationMinutes * 60 * 1000,
-                modelSelection: itemSel,
-                forceNewSession: Boolean(item?.force_new_session),
-              })
-              if (scheduleId) {
-                await client.call('schedule_report_outcome', started
-                  ? { schedule_id: scheduleId, ok: true }
-                  : { schedule_id: scheduleId, ok: false, error: 'wake_start_returned_null' }, 5000)
-              }
+              await dispatchScheduleItem(ws, client, sel, item)
             } catch (err) {
-              const detail = wakeErrorDetail(err)
-              logWake(ws, `schedule_start_failed id=${scheduleId || 'unknown'} ${detail}`)
-              if (scheduleId) {
-                try {
-                  await client.call('schedule_report_outcome', {
-                    schedule_id: scheduleId,
-                    ok: false,
-                    error: detail,
-                  }, 5000)
-                } catch { /* best-effort status update */ }
-              }
+              logWake(ws, `schedule_dispatch_failed id=${item?.id || 'unknown'} ${wakeErrorDetail(err)}`)
             }
           }
         } catch (err) {
@@ -2019,18 +2356,34 @@ export function apply(ctx) {
       force_new_session: { type: 'boolean', description: 'Optional updated force_new_session flag.' },
       reasoning_effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional updated reasoning effort override (pass null to clear and inherit).' },
     }, ['schedule_id']],
-    ['pa_schedule_list', 'schedule_list', 'List Continuum autonomous schedules.', {
-      status: { type: 'string', enum: ['active', 'paused', 'completed', 'expired', 'failed'] },
+    ['pa_schedule_list', 'schedule_list', 'List Continuum autonomous schedules (defaults to active and paused only; pass status or include_inactive=true for history).', {
+      status: { type: 'string', enum: ['active', 'paused', 'completed', 'expired', 'failed', 'cancelled'] },
+      activity_id: { type: 'string', description: 'Optional filter by target_activity_id.' },
+      schedule_id: { type: 'string', description: 'Optional filter by exact schedule_id.' },
+      include_inactive: { type: 'boolean', description: 'Include completed, expired, failed, and cancelled schedules (default false).' },
     }, []],
+    ['pa_schedule_get', 'schedule_get', 'Get full details for a single Continuum schedule by ID.', {
+      schedule_id: { type: 'string' },
+    }, ['schedule_id']],
     ['pa_schedule_pause', 'schedule_pause', 'Pause an active Continuum schedule without deleting it.', {
       schedule_id: { type: 'string' },
     }, ['schedule_id']],
     ['pa_schedule_resume', 'schedule_resume', 'Resume a paused Continuum schedule (recurring schedules recompute next_run_at from now with no missed-tick storm).', {
       schedule_id: { type: 'string' },
     }, ['schedule_id']],
-    ['pa_schedule_cancel', 'schedule_cancel', 'Cancel and remove a Continuum schedule.', {
+    ['pa_schedule_cancel', 'schedule_cancel', 'Cancel a Continuum schedule (marks it cancelled and preserves history).', {
       schedule_id: { type: 'string' },
     }, ['schedule_id']],
+    ['pa_run_list', 'run_list', 'List Continuum autonomous wake execution Runs (newest first, summaries only, default limit 10).', {
+      activity_id: { type: 'string', description: 'Optional filter by Activity ID.' },
+      schedule_id: { type: 'string', description: 'Optional filter by Schedule ID.' },
+      status: { type: 'string', enum: ['queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled'] },
+      limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max summaries to return (default 10, max 50).' },
+      offset: { type: 'integer', minimum: 0, description: 'Pagination offset (default 0).' },
+    }, []],
+    ['pa_run_get', 'run_get', 'Get full details for a single Continuum Run by ID (including full note, brief, and error).', {
+      run_id: { type: 'string' },
+    }, ['run_id']],
   ]
 
   for (const [toolName, rpcMethod, description, properties, required] of scheduleTools) {

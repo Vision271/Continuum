@@ -17,7 +17,8 @@ from pa.memory.store import _atomic_write
 from .activity import validate_activity_id
 
 SCHEDULE_KINDS = ("once", "recurring")
-SCHEDULE_STATUSES = ("active", "paused", "completed", "expired", "failed")
+SCHEDULE_STATUSES = ("active", "paused", "completed", "expired", "failed", "cancelled")
+ACTIVE_SCHEDULE_STATUSES = ("active", "paused")
 REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _UNSET: Any = object()
 DEFAULT_MAX_ROUNDS = 5
@@ -375,13 +376,36 @@ class ScheduleStore:
                 return item
         return None
 
-    def list(self, *, status: str | None = None) -> list[ScheduleEntry]:
+    def list(
+        self,
+        *,
+        status: str | None = None,
+        activity_id: str | None = None,
+        schedule_id: str | None = None,
+        include_inactive: bool = False,
+    ) -> list[ScheduleEntry]:
         if status is not None and status not in SCHEDULE_STATUSES:
             raise ValueError(f"invalid schedule status: {status!r}")
+        if schedule_id is not None:
+            schedule_id = validate_schedule_id(schedule_id)
+        if activity_id is not None:
+            activity_id = validate_activity_id(activity_id)
         if not self.path.is_file():
             return []
         items, _ = self._read_locked()
-        return [item for item in items if status is None or item.status == status]
+        result: list[ScheduleEntry] = []
+        for item in items:
+            if schedule_id is not None and item.id != schedule_id:
+                continue
+            if activity_id is not None and item.target_activity_id != activity_id:
+                continue
+            if status is not None:
+                if item.status != status:
+                    continue
+            elif not include_inactive and item.status not in ACTIVE_SCHEDULE_STATUSES:
+                continue
+            result.append(item)
+        return result
 
     def update(
         self,
@@ -545,18 +569,31 @@ class ScheduleStore:
             self._write_locked(updated, original=raw)
             return found
 
-    def cancel(self, schedule_id: str) -> bool:
+    def cancel(self, schedule_id: str, *, now: datetime | None = None) -> bool:
         sid = validate_schedule_id(schedule_id)
         if not self.path.is_file():
             return False
+        stamp = _now_utc(now).isoformat()
         with file_lock(self._lock_path) as locked:
             if not locked:
                 raise BlockingIOError("schedules file is busy")
             items, raw = self._read_locked()
-            kept = [item for item in items if item.id != sid]
-            if len(kept) == len(items):
+            updated: list[ScheduleEntry] = []
+            found = False
+            for item in items:
+                if item.id == sid:
+                    found = True
+                    updated.append(ScheduleEntry(**{
+                        **item.to_dict(),
+                        "status": "cancelled",
+                        "next_run_at": None,
+                        "updated_at": stamp,
+                    }))
+                else:
+                    updated.append(item)
+            if not found:
                 return False
-            self._write_locked(kept, original=raw)
+            self._write_locked(updated, original=raw)
             return True
 
     def claim_due(self, *, now: datetime | None = None, tz: tzinfo | None = None) -> list[ScheduleEntry]:

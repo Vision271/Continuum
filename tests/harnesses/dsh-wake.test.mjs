@@ -634,3 +634,71 @@ test('schedule max_rounds (up to 20) and max_duration_minutes (up to 120) apply 
   const header = fx.followups[0].msg.content[0].text
   assert.match(header, /round="1\/20"/)
 })
+
+test('same activity queues second once schedule and drains after first yield; run & schedule history tools', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const fx = fixture(t)
+  const fg = await fx.createForeground('session-fg-queue')
+  await fx.tools.get('activity_create').execute({
+    activity_class: 'autonomous',
+    activity_id: 'act-serial',
+    title: 'Serial Test',
+    status: 'active',
+  }, { agent: fg })
+
+  // Create and start first schedule.
+  const s1Raw = await fx.tools.get('pa_schedule_create').execute({
+    kind: 'once',
+    when: '+1s',
+    target_activity_id: 'act-serial',
+    note: 'first task',
+  }, { agent: fg })
+  const s1 = JSON.parse(s1Raw.json).schedule
+  await sleep(1100)
+  t.mock.timers.tick(30000)
+  await waitFor(() => fx.createdWakeAgents.length === 1 && fx.followups.length === 1)
+
+  // While first wake is still running, trigger a second once schedule for the same Activity.
+  await fx.tools.get('pa_schedule_create').execute({
+    kind: 'once',
+    when: '+1s',
+    target_activity_id: 'act-serial',
+    note: 'second task queued',
+  }, { agent: fg })
+  await sleep(1100)
+  t.mock.timers.tick(30000)
+  await sleep(300)
+
+  // Must NOT spawn a second concurrent session.
+  assert.equal(fx.createdWakeAgents.length, 1, 'second schedule must wait while first wake holds Activity lock')
+  const midRuns = JSON.parse((await fx.tools.get('pa_run_list').execute({ activity_id: 'act-serial' }, { agent: fg })).json)
+  assert.equal(midRuns.total, 2)
+  assert.deepEqual(new Set(midRuns.runs.map(r => r.status)), new Set(['running', 'queued']))
+
+  // pa_schedule_list defaults to active/paused only; completed schedules are hidden unless include_inactive=true.
+  const activeOnly = JSON.parse((await fx.tools.get('pa_schedule_list').execute({}, { agent: fg })).json)
+  assert.equal(activeOnly.schedules.length, 0)
+  const withInactive = JSON.parse((await fx.tools.get('pa_schedule_list').execute({ include_inactive: true }, { agent: fg })).json)
+  assert.equal(withInactive.schedules.length, 2)
+  const s1Detail = JSON.parse((await fx.tools.get('pa_schedule_get').execute({ schedule_id: s1.id }, { agent: fg })).json)
+  assert.equal(s1Detail.schedule.id, s1.id)
+
+  // Finish first wake -> queued second task drains automatically.
+  const wake1 = fx.createdWakeAgents[0]
+  await fx.tools.get('wake_yield').execute({ target: 'end', brief: 'first done' }, { agent: wake1 })
+  fx.hooks['session/event'](wake1.session, { type: 'turn/end', data: {} })
+  await waitFor(() => fx.followups.length >= 2)
+  assert.match(fx.followups[1].msg.content[0].text, /second task queued/)
+
+  // Verify first Run recorded succeeded + yield + brief, and full note via pa_run_get.
+  const afterRuns = JSON.parse((await fx.tools.get('pa_run_list').execute({ activity_id: 'act-serial' }, { agent: fg })).json)
+  const firstSummary = afterRuns.runs.find(r => r.schedule_id === s1.id)
+  assert.ok(firstSummary)
+  assert.equal(firstSummary.status, 'succeeded')
+  assert.equal(firstSummary.stop_reason, 'yield')
+  assert.equal(firstSummary.brief, 'first done')
+  assert.equal(firstSummary.note, undefined)
+
+  const firstDetail = JSON.parse((await fx.tools.get('pa_run_get').execute({ run_id: firstSummary.run_id }, { agent: fg })).json)
+  assert.equal(firstDetail.run.note, 'first task')
+})

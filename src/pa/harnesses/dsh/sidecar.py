@@ -13,6 +13,7 @@ import uuid
 
 from pa.context import handoff, recall, situation
 from pa.context.activity import DEFAULT_CHAT_ACTIVITY_ID, ActivityStore, validate_activity_id
+from pa.context.runs import DEFAULT_LIST_LIMIT as DEFAULT_RUN_LIST_LIMIT, RunStore
 from pa.context.schedule import ScheduleStore
 from pa.core.paths import WorkspaceLayout, contained
 from pa.core.profile import WorkspaceProfile, load_profile, now_in
@@ -98,6 +99,7 @@ class SidecarServer:
         self.layout = WorkspaceLayout(self.workspace)
         self._activities = ActivityStore(self.layout)
         self._schedules = ScheduleStore(self.layout)
+        self._runs = RunStore(self.layout)
         if stdin is None and hasattr(sys.stdin, "reconfigure"):
             sys.stdin.reconfigure(encoding="utf-8", errors="replace")
         if stdout is None and hasattr(sys.stdout, "reconfigure"):
@@ -848,8 +850,17 @@ class SidecarServer:
         return {"schedule": entry.to_dict()}
 
     def handle_schedule_list(self, params: dict) -> dict:
-        items = self._schedules.list(status=params.get("status"))
+        items = self._schedules.list(
+            status=params.get("status"),
+            activity_id=params.get("activity_id") or None,
+            schedule_id=params.get("schedule_id") or None,
+            include_inactive=bool(params.get("include_inactive", False)),
+        )
         return {"schedules": [item.to_dict() for item in items]}
+
+    def handle_schedule_get(self, params: dict) -> dict:
+        entry = self._schedules.get(str(params["schedule_id"]))
+        return {"schedule": entry.to_dict() if entry else None}
 
     def handle_schedule_pause(self, params: dict) -> dict:
         entry = self._schedules.pause(str(params["schedule_id"]))
@@ -878,6 +889,77 @@ class SidecarServer:
             tz=profile.tz,
         )
         return {"schedule": entry.to_dict()}
+
+    def handle_run_create(self, params: dict) -> dict:
+        entry = self._runs.create(
+            run_id=params.get("run_id") or None,
+            status=str(params.get("status") or "running"),
+            entry_mode=str(params.get("entry_mode") or "router"),
+            schedule_id=params.get("schedule_id") or None,
+            schedule_kind=params.get("schedule_kind") or None,
+            activity_id=params.get("activity_id") or None,
+            session_id=params.get("session_id") or None,
+            max_rounds=int(params.get("max_rounds") or 5),
+            max_runtime_seconds=int(params.get("max_runtime_seconds") or 900),
+            force_new_session=bool(params.get("force_new_session", False)),
+            reasoning_effort=params.get("reasoning_effort") or None,
+            note=str(params.get("note") or ""),
+        )
+        return {"run": entry.to_dict()}
+
+    def handle_run_enqueue(self, params: dict) -> dict:
+        entry, coalesced = self._runs.enqueue(
+            schedule_id=params.get("schedule_id") or None,
+            schedule_kind=str(params.get("schedule_kind") or "once"),
+            activity_id=str(params["activity_id"]),
+            max_rounds=int(params.get("max_rounds") or 5),
+            max_runtime_seconds=int(params.get("max_runtime_seconds") or 900),
+            force_new_session=bool(params.get("force_new_session", False)),
+            reasoning_effort=params.get("reasoning_effort") or None,
+            note=str(params.get("note") or ""),
+        )
+        return {"run": entry.to_dict(), "coalesced": coalesced}
+
+    def handle_run_update(self, params: dict) -> dict:
+        kwargs: dict = {}
+        for key in (
+            "status",
+            "activity_id",
+            "session_id",
+            "rounds_used",
+            "hops",
+            "stop_reason",
+            "brief",
+            "error",
+        ):
+            if key in params:
+                kwargs[key] = params[key]
+        entry = self._runs.update(str(params["run_id"]), **kwargs)
+        return {"run": entry.to_dict()}
+
+    def handle_run_claim_next(self, params: dict) -> dict:
+        entry = self._runs.claim_next_queued(str(params["activity_id"]))
+        return {"run": entry.to_dict() if entry else None}
+
+    def handle_run_recover_stale(self, params: dict) -> dict:
+        active_ids = params.get("active_run_ids")
+        keep = {str(x) for x in active_ids} if isinstance(active_ids, list) else set()
+        recovered = self._runs.recover_stale(active_run_ids=keep)
+        return {"recovered": recovered}
+
+    def handle_run_list(self, params: dict) -> dict:
+        runs, total = self._runs.list(
+            activity_id=params.get("activity_id") or None,
+            schedule_id=params.get("schedule_id") or None,
+            status=params.get("status") or None,
+            limit=int(params.get("limit") or DEFAULT_RUN_LIST_LIMIT),
+            offset=int(params.get("offset") or 0),
+        )
+        return {"runs": runs, "total": total}
+
+    def handle_run_get(self, params: dict) -> dict:
+        entry = self._runs.get(str(params["run_id"]))
+        return {"run": entry}
 
     def handle_activity_situation_publish(self, params: dict) -> dict:
         profile = load_profile(self.workspace)
@@ -1158,6 +1240,8 @@ class SidecarServer:
                 result = self.handle_schedule_update(params)
             elif method == "schedule_list":
                 result = self.handle_schedule_list(params)
+            elif method == "schedule_get":
+                result = self.handle_schedule_get(params)
             elif method == "schedule_pause":
                 result = self.handle_schedule_pause(params)
             elif method == "schedule_resume":
@@ -1168,6 +1252,20 @@ class SidecarServer:
                 result = self.handle_schedule_claim_due(params)
             elif method == "schedule_report_outcome":
                 result = self.handle_schedule_report_outcome(params)
+            elif method == "run_create":
+                result = self.handle_run_create(params)
+            elif method == "run_enqueue":
+                result = self.handle_run_enqueue(params)
+            elif method == "run_update":
+                result = self.handle_run_update(params)
+            elif method == "run_claim_next":
+                result = self.handle_run_claim_next(params)
+            elif method == "run_recover_stale":
+                result = self.handle_run_recover_stale(params)
+            elif method == "run_list":
+                result = self.handle_run_list(params)
+            elif method == "run_get":
+                result = self.handle_run_get(params)
             elif method == "runtime_status":
                 result = self.handle_runtime_status(params)
             elif method == "ping":
